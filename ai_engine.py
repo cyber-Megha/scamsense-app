@@ -29,14 +29,12 @@ VISION_MODELS = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
 ]
 
 TEXT_GEMINI_MODELS = [
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
 ]
 
 HIGH_RISK_VISUAL_TOKENS = (
@@ -155,7 +153,7 @@ def _get_domain_age_rdap(domain: str) -> dict:
 
     info = {"checked": False, "is_newly_registered": False, "age_days": None, "created_date": None}
     try:
-        r = requests.get(f"https://rdap.org/domain/{root_dom}", timeout=5, headers={"Accept": "application/rdap+json"})
+        r = requests.get(f"https://rdap.org/domain/{root_dom}", timeout=2.0, headers={"Accept": "application/rdap+json"})
         if r.status_code == 200:
             payload = r.json()
             for ev in payload.get("events") or []:
@@ -184,7 +182,7 @@ def _check_tls_valid(host: str) -> bool:
         return False
     try:
         ctx = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=4) as sock:
+        with socket.create_connection((host, 443), timeout=1.5) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                 ssock.getpeercert()
                 return True
@@ -219,7 +217,7 @@ def _probe_http_behaviour(url: str) -> dict:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
     try:
-        resp = requests.get(url, headers=headers, timeout=7, allow_redirects=True)
+        resp = requests.get(url, headers=headers, timeout=2.5, allow_redirects=True)
         beh["http_status"] = resp.status_code
         beh["final_url"] = resp.url or url
         beh["redirect_count"] = len(resp.history or [])
@@ -229,7 +227,7 @@ def _probe_http_behaviour(url: str) -> dict:
         if orig_host and final_host and orig_host != final_host:
             beh["cross_domain_redirect"] = True
 
-        html = resp.text or ""
+        html = (resp.text or "")[:80000]
         low_html = html.lower()
 
         title_m = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
@@ -246,7 +244,7 @@ def _probe_http_behaviour(url: str) -> dict:
 
         visible_txt = re.sub(r"<script[^>]*>.*?</script>|<style[^>]*>.*?</style>|<[^>]+>", " ", html, flags=re.DOTALL | re.IGNORECASE)
         visible_txt = re.sub(r"\s+", " ", visible_txt).strip()
-        beh["text_snippet"] = visible_txt[:400]
+        beh["text_snippet"] = visible_txt[:300]
         if len(visible_txt) < 80 and ("<script" in low_html or resp.status_code == 200):
             beh["sparse_or_js_page"] = True
 
@@ -288,7 +286,7 @@ def _probe_http_behaviour(url: str) -> dict:
     return beh
 
 
-def build_and_enrich_intel(content_type: str, text_data: str, intel: dict) -> dict:
+def build_and_enrich_intel(content_type: str, text_data: str, intel: dict, is_image: bool = False) -> dict:
     enriched = dict(intel or {})
     target_url = _extract_first_url(text_data)
     if not target_url and isinstance(enriched.get("behaviour"), dict):
@@ -340,34 +338,23 @@ def build_and_enrich_intel(content_type: str, text_data: str, intel: dict) -> di
         re.search(r"/(?:u|user|users|profile|s|share|shared|d|drive|view|c|channel|form|d/e)/[^/]+", path, flags=re.IGNORECASE)
     )
 
-    if "domain" not in existing_heur:
-        existing_heur["domain"] = host
-    if "protocol" not in existing_heur:
-        existing_heur["protocol"] = scheme.upper()
-    if "is_ip_host" not in existing_heur:
-        existing_heur["is_ip_host"] = is_ip
-    if "is_punycode" not in existing_heur:
-        existing_heur["is_punycode"] = is_punycode
-    if "has_at_trap" not in existing_heur:
-        existing_heur["has_at_trap"] = has_at_trap
-    if "risky_tld" not in existing_heur:
-        existing_heur["risky_tld"] = risky_tld
-    if "tunnel_or_cloud_host" not in existing_heur:
-        existing_heur["tunnel_or_cloud_host"] = tunnel_cloud
-    if "subdomain_count" not in existing_heur:
-        existing_heur["subdomain_count"] = len(sub_labels)
-    if "gibberish_subdomains" not in existing_heur:
-        existing_heur["gibberish_subdomains"] = gib_subs
-    if "path_length" not in existing_heur:
-        existing_heur["path_length"] = len(path)
-    if "url_entropy" not in existing_heur:
-        existing_heur["url_entropy"] = round(_shannon_entropy(path + query), 2)
+    existing_heur.setdefault("domain", host)
+    existing_heur.setdefault("protocol", scheme.upper())
+    existing_heur.setdefault("is_ip_host", is_ip)
+    existing_heur.setdefault("is_punycode", is_punycode)
+    existing_heur.setdefault("has_at_trap", has_at_trap)
+    existing_heur.setdefault("risky_tld", risky_tld)
+    existing_heur.setdefault("tunnel_or_cloud_host", tunnel_cloud)
+    existing_heur.setdefault("subdomain_count", len(sub_labels))
+    existing_heur.setdefault("gibberish_subdomains", gib_subs)
+    existing_heur.setdefault("path_length", len(path))
+    existing_heur.setdefault("url_entropy", round(_shannon_entropy(path + query), 2))
 
-    if "tls_valid" not in existing_ssl:
+    if "tls_valid" not in existing_ssl and not is_image:
         existing_ssl["tls_valid"] = _check_tls_valid(host) if scheme == "https" else False
     existing_heur["ssl"] = existing_ssl
 
-    if not existing_age.get("checked"):
+    if not existing_age.get("checked") and not is_image:
         existing_age = _get_domain_age_rdap(host)
     existing_heur["domain_age"] = existing_age
 
@@ -394,16 +381,11 @@ def build_and_enrich_intel(content_type: str, text_data: str, intel: dict) -> di
                 except Exception:
                     pass
 
-    if "external_wrapped_hosts" not in existing_wrap:
-        existing_wrap["external_wrapped_hosts"] = list(dict.fromkeys(ext_wrapped))
-    if "has_nested_wrapped_url" not in existing_wrap:
-        existing_wrap["has_nested_wrapped_url"] = nested_wrapped
-    if "decoded_base64_lures" not in existing_wrap:
-        existing_wrap["decoded_base64_lures"] = decoded_b64_lures
-    if "double_encoded_url" not in existing_wrap:
-        existing_wrap["double_encoded_url"] = double_encoded
-    if "has_fragment_payload" not in existing_wrap:
-        existing_wrap["has_fragment_payload"] = len(frag) >= 24
+    existing_wrap.setdefault("external_wrapped_hosts", list(dict.fromkeys(ext_wrapped)))
+    existing_wrap.setdefault("has_nested_wrapped_url", nested_wrapped)
+    existing_wrap.setdefault("decoded_base64_lures", decoded_b64_lures)
+    existing_wrap.setdefault("double_encoded_url", double_encoded)
+    existing_wrap.setdefault("has_fragment_payload", len(frag) >= 24)
     existing_heur["wrapper_cloak"] = existing_wrap
 
     red_keys = {"redirect", "redirect_uri", "redirect_url", "next", "return", "return_url", "url", "dest", "destination", "target", "goto"}
@@ -432,51 +414,32 @@ def build_and_enrich_intel(content_type: str, text_data: str, intel: dict) -> di
                     risky_scopes.append(sc)
 
     is_oauth = any(tok in low_full for tok in ("/oauth", "oauth2", "/authorize", "client_id=", "redirect_uri="))
-    if "external_redirect_params" not in existing_oauth:
-        existing_oauth["external_redirect_params"] = ext_red
-    if "suspicious_param_values" not in existing_oauth:
-        existing_oauth["suspicious_param_values"] = susp_params
-    if "risky_oauth_scopes" not in existing_oauth:
-        existing_oauth["risky_oauth_scopes"] = risky_scopes
-    if "is_oauth_or_auth_flow" not in existing_oauth:
-        existing_oauth["is_oauth_or_auth_flow"] = is_oauth
-    if "has_truncated_ellipsis" not in existing_oauth:
-        existing_oauth["has_truncated_ellipsis"] = "..." in target_url or "…" in target_url
-    if "smuggle_or_affiliate_params" not in existing_oauth:
-        existing_oauth["smuggle_or_affiliate_params"] = list(dict.fromkeys(smuggle_hits))
-    if "has_base64_query_blob" not in existing_oauth:
-        existing_oauth["has_base64_query_blob"] = b64_query
+    existing_oauth.setdefault("external_redirect_params", ext_red)
+    existing_oauth.setdefault("suspicious_param_values", susp_params)
+    existing_oauth.setdefault("risky_oauth_scopes", risky_scopes)
+    existing_oauth.setdefault("is_oauth_or_auth_flow", is_oauth)
+    existing_oauth.setdefault("has_truncated_ellipsis", "..." in target_url or "…" in target_url)
+    existing_oauth.setdefault("smuggle_or_affiliate_params", list(dict.fromkeys(smuggle_hits)))
+    existing_oauth.setdefault("has_base64_query_blob", b64_query)
     existing_heur["oauth_analysis"] = existing_oauth
 
-    if "apk_or_cheat_lure_tokens" not in existing_path:
-        existing_path["apk_or_cheat_lure_tokens"] = apk_hits
-    if "gibberish_path_segments" not in existing_path:
-        existing_path["gibberish_path_segments"] = gib_segs
-    if "login_or_lure_tokens" not in existing_path:
-        existing_path["login_or_lure_tokens"] = login_hits
-    if "lure_on_ugc_or_profile_path" not in existing_path:
-        existing_path["lure_on_ugc_or_profile_path"] = bool(login_hits and has_shared_user_path)
-    if "lure_on_tunnel_or_cloud_host" not in existing_path:
-        existing_path["lure_on_tunnel_or_cloud_host"] = bool(login_hits and tunnel_cloud)
-    if "has_short_code" not in existing_path:
-        existing_path["has_short_code"] = has_short_code
-    if "is_url_shortener" not in existing_path:
-        existing_path["is_url_shortener"] = is_shortener
-    if "has_shared_user_path" not in existing_path:
-        existing_path["has_shared_user_path"] = has_shared_user_path
-    if "is_scheduling_or_form_host" not in existing_path:
-        existing_path["is_scheduling_or_form_host"] = sched_form
-    if "brand_mismatch_tokens" not in existing_path:
-        existing_path["brand_mismatch_tokens"] = brand_mismatches
-    if "has_double_dash_trick" not in existing_path:
-        existing_path["has_double_dash_trick"] = "--" in host or "--" in path
-    if "encoded_percent_count" not in existing_path:
-        existing_path["encoded_percent_count"] = low_full.count("%")
+    existing_path.setdefault("apk_or_cheat_lure_tokens", apk_hits)
+    existing_path.setdefault("gibberish_path_segments", gib_segs)
+    existing_path.setdefault("login_or_lure_tokens", login_hits)
+    existing_path.setdefault("lure_on_ugc_or_profile_path", bool(login_hits and has_shared_user_path))
+    existing_path.setdefault("lure_on_tunnel_or_cloud_host", bool(login_hits and tunnel_cloud))
+    existing_path.setdefault("has_short_code", has_short_code)
+    existing_path.setdefault("is_url_shortener", is_shortener)
+    existing_path.setdefault("has_shared_user_path", has_shared_user_path)
+    existing_path.setdefault("is_scheduling_or_form_host", sched_form)
+    existing_path.setdefault("brand_mismatch_tokens", brand_mismatches)
+    existing_path.setdefault("has_double_dash_trick", "--" in host or "--" in path)
+    existing_path.setdefault("encoded_percent_count", low_full.count("%"))
     existing_heur["path_context"] = existing_path
 
     enriched["heuristics"] = existing_heur
 
-    if existing_beh.get("http_status") is None and not existing_beh.get("final_url"):
+    if existing_beh.get("http_status") is None and not existing_beh.get("final_url") and not is_image:
         probed = _probe_http_behaviour(target_url)
         for k, v in probed.items():
             if k not in existing_beh or existing_beh[k] in (None, "", [], False, 0):
@@ -488,20 +451,15 @@ def build_and_enrich_intel(content_type: str, text_data: str, intel: dict) -> di
     return enriched
 
 
-def _extract_email_from_text(txt: str) -> str:
-    m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", (txt or "").strip())
-    return m.group(0).lower() if m else ""
-
-
 def _prepare_image_for_vision(image_bytes: bytes) -> Image.Image:
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    max_dim = 1024
+    max_dim = 768
     w, h = img.size
     if max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
         img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=80, optimize=True)
+    img.save(buf, format="JPEG", quality=75, optimize=True)
     buf.seek(0)
     return Image.open(buf)
 
@@ -763,9 +721,9 @@ def compute_behavioral_score(content_type: str, text_data: str, intel: dict) -> 
         if has_any_lure or int(heur.get("subdomain_count") or 0) >= 2:
             score += 14
             reasons.append("Unencrypted HTTP combined with lure keywords or multi-level subdomain")
-    elif heur.get("protocol") == "HTTPS" and heur.get("domain") and not ssl_info.get("tls_valid"):
-        score += 28
-        reasons.append("TLS certificate verification failed")
+    elif heur.get("protocol") == "HTTPS" and heur.get("domain") and ssl_info.get("tls_valid") is False:
+        score += 24
+        reasons.append("TLS certificate check failed or unverified")
 
     if (beh.get("http_status") in (None, 0) or beh.get("bot_blocked_or_evasive")) and has_any_lure:
         score += 14
@@ -1131,7 +1089,7 @@ def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = 
                         "temperature": 0.0,
                         "response_format": {"type": "json_object"}
                     },
-                    timeout=8
+                    timeout=5
                 )
                 if r.status_code == 200:
                     choices = r.json().get("choices") or []
@@ -1156,7 +1114,7 @@ def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = 
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.0
                     },
-                    timeout=8
+                    timeout=5
                 )
                 if r.status_code == 200:
                     choices = r.json().get("choices") or []
@@ -1325,10 +1283,11 @@ def _cleanup_cache():
 
 def analyze_threat(content_type: str, text_data: str = "", image_bytes: bytes = None, extra_intel: dict = None) -> dict:
     _cleanup_cache()
-    intel = build_and_enrich_intel(content_type, text_data, extra_intel)
+    is_img = bool(image_bytes)
+    intel = build_and_enrich_intel(content_type, text_data, extra_intel, is_image=is_img)
     img_hash = hashlib.sha256(image_bytes).hexdigest() if image_bytes else "no_img"
     cache_key = hashlib.sha256(
-        f"v6.3:{content_type}:{text_data}:{img_hash}:{json.dumps(intel, sort_keys=True, default=str)}".encode()
+        f"v6.4:{content_type}:{text_data}:{img_hash}:{json.dumps(intel, sort_keys=True, default=str)}".encode()
     ).hexdigest()
 
     cached = RESULT_CACHE.get(cache_key)
@@ -1336,10 +1295,10 @@ def analyze_threat(content_type: str, text_data: str = "", image_bytes: bytes = 
         return cached[1]
 
     det_score, reasons = compute_behavioral_score(content_type, text_data, intel)
-    if image_bytes and det_score < 20:
+    if is_img and det_score < 20:
         det_score = 20
 
-    compact_intel = json.dumps(intel, default=str)[:6000]
+    compact_intel = json.dumps(intel, default=str)[:4500]
 
     prompt = f"""
 You are a Principal Digital Forensics & Anti-Phishing Analyst for ScamSense.
@@ -1348,7 +1307,7 @@ Evaluate BOTH sender and body independently and together: a risky sender with ne
 Do not invent facts not present in the telemetry, and do not mention internal AI model names.
 
 Content Type: {content_type}
-User Input: {(text_data or "")[:1500]}
+User Input: {(text_data or "")[:1200]}
 Computed Baseline Score: {det_score}/100
 Observed Signals: {reasons}
 Telemetry JSON: {compact_intel}
@@ -1371,7 +1330,7 @@ Return ONLY valid JSON:
 
     ai_result = run_ai_pipeline(prompt, det_score, image_bytes=image_bytes)
     final_result = ai_result or fallback_forensics(
-        content_type, text_data, intel, det_score, reasons, is_image=bool(image_bytes)
+        content_type, text_data, intel, det_score, reasons, is_image=is_img
     )
 
     RESULT_CACHE[cache_key] = (time.time(), final_result)
