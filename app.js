@@ -215,7 +215,7 @@ function showResult(res) {
 async function sendReq(endpoint, formData, name) {
     setScanning(name);
     const controller = new AbortController();
-    const timerId = setTimeout(() => controller.abort(), 35000);
+    const timerId = setTimeout(() => controller.abort(), 55000);
     try {
         const r = await fetch("/api/scan" + endpoint, {
             method: "POST",
