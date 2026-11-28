@@ -1,4 +1,5 @@
 import re
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -6,7 +7,7 @@ from scanners import extract_text_from_document, decode_qr_from_image
 from threat_intel import analyze_url_deep, check_email_domain_dns, analyze_email_source
 from ai_engine import analyze_threat
 
-app = FastAPI(title="ScamSense Zero-Trust Threat Engine", version="5.3")
+app = FastAPI(title="ScamSense Zero-Trust Threat Engine", version="5.5")
 
 app.add_middleware(
     CORSMiddleware,
@@ -14,6 +15,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _safe_url_intel(url: str, timeout_sec: float = 8.0):
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(analyze_url_deep, url)
+            return fut.result(timeout=timeout_sec)
+    except FuturesTimeoutError:
+        return None
+    except Exception:
+        return None
 
 
 def extract_and_scan_embedded_urls(text: str):
@@ -26,8 +38,10 @@ def extract_and_scan_embedded_urls(text: str):
             if not clean_u or clean_u in seen:
                 continue
             seen.add(clean_u)
-            intel_reports.append(analyze_url_deep(clean_u))
-            if len(intel_reports) >= 3:
+            rep = _safe_url_intel(clean_u, timeout_sec=6.0)
+            if rep:
+                intel_reports.append(rep)
+            if len(intel_reports) >= 2:
                 break
         return intel_reports if intel_reports else None
     except Exception:
@@ -40,7 +54,7 @@ async def scan_url(url: str = Form(...)):
         clean_url = (url or "").strip()
         if not clean_url:
             return {"status": "error", "message": "Please provide a valid URL."}
-        deep_intel = analyze_url_deep(clean_url)
+        deep_intel = _safe_url_intel(clean_url, timeout_sec=8.0)
         result = analyze_threat(
             content_type="Website URL",
             text_data=clean_url,
@@ -62,14 +76,37 @@ async def scan_qr(file: UploadFile = File(...)):
             return {"status": "error", "message": "No valid QR code found or QR could not be decoded."}
 
         payload_str = qr_payload.strip()
+        low_p = payload_str.lower()
         url_intel = None
-        if re.search(r"(https?://|www\.|\.[a-z]{2,})", payload_str.lower()) and " " not in payload_str:
-            url_intel = analyze_url_deep(payload_str)
 
-        c_type = "UPI Payment QR Payload" if payload_str.lower().startswith("upi://") else "QR Code Payload"
+        if low_p.startswith("upi://"):
+            c_type = "UPI Payment QR Payload"
+            focus_note = (
+                "FORENSIC CHECK: Inspect UPI recipient/VPA, amount, payment/collect cues, "
+                "and any visual/logo/screenshot disguise in the image."
+            )
+            attach_img = True
+        elif re.search(r"(https?://|www\.|\.[a-z]{2,})", low_p) and " " not in payload_str:
+            c_type = "QR Code URL Payload"
+            url_intel = _safe_url_intel(payload_str, timeout_sec=8.0)
+            focus_note = (
+                "FORENSIC CHECK: Inspect decoded URL reputation, domain age, TLS, redirects, "
+                "shorteners/wrappers/parameters, and whether any logo or visual disguise in the QR image "
+                "mismatches or masks the true destination."
+            )
+            attach_img = True
+        else:
+            c_type = "QR Code Text / Raw Payload"
+            focus_note = (
+                "FORENSIC CHECK: Inspect decoded text/command/prompt for social engineering, lures, "
+                "or hidden traps, along with any visual context in the image."
+            )
+            attach_img = True
+
         result = analyze_threat(
             content_type=c_type,
-            text_data=f"Decoded QR Data: {payload_str}",
+            text_data=f"Decoded QR Data: {payload_str}\n{focus_note}",
+            image_bytes=file_bytes if attach_img else None,
             extra_intel=url_intel
         )
         return {"status": "success", "decoded_qr": payload_str, "url_intel": url_intel, "data": result}
