@@ -7,10 +7,8 @@ import math
 import time
 import base64
 import urllib.parse
-import ssl
-import socket
 import requests
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from google import genai
 from PIL import Image
 
@@ -23,7 +21,7 @@ gemini_client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
 RESULT_CACHE = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
-RDAP_CACHE = {}
+MAX_PIPELINE_SECONDS = 8.5
 
 VISION_MODELS = [
     "gemini-2.5-flash",
@@ -138,154 +136,6 @@ def _is_gibberish_label(label: str) -> bool:
     return bool(ent >= 3.2 and (has_mixed_digits_letters or low_vowel_ratio or len(clean) >= 11))
 
 
-def _get_domain_age_rdap(domain: str) -> dict:
-    dom = (domain or "").lower().strip().lstrip("www.")
-    if not dom or re.match(r"^\d{1,3}(\.\d{1,3}){3}$", dom):
-        return {"checked": False, "is_newly_registered": False, "age_days": None, "created_date": None}
-
-    now_ts = time.time()
-    cached = RDAP_CACHE.get(dom)
-    if cached and (now_ts - cached[0]) < 86400:
-        return cached[1]
-
-    parts = dom.split(".")
-    root_dom = ".".join(parts[-2:]) if len(parts) >= 2 else dom
-
-    info = {"checked": False, "is_newly_registered": False, "age_days": None, "created_date": None}
-    try:
-        r = requests.get(f"https://rdap.org/domain/{root_dom}", timeout=2.0, headers={"Accept": "application/rdap+json"})
-        if r.status_code == 200:
-            payload = r.json()
-            for ev in payload.get("events") or []:
-                if (ev.get("eventAction") or "").lower() == "registration" and ev.get("eventDate"):
-                    dt_str = ev["eventDate"]
-                    dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    age_days = max(0, int((datetime.now(timezone.utc) - dt).days))
-                    info = {
-                        "checked": True,
-                        "is_newly_registered": age_days <= 90,
-                        "age_days": age_days,
-                        "created_date": dt.date().isoformat()
-                    }
-                    break
-    except Exception:
-        pass
-
-    RDAP_CACHE[dom] = (now_ts, info)
-    return info
-
-
-def _check_tls_valid(host: str) -> bool:
-    if not host or re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host):
-        return False
-    try:
-        ctx = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=1.5) as sock:
-            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                ssock.getpeercert()
-                return True
-    except Exception:
-        return False
-
-
-def _probe_http_behaviour(url: str) -> dict:
-    beh = {
-        "http_status": None,
-        "final_url": url,
-        "redirect_count": 0,
-        "cross_domain_redirect": False,
-        "title": "",
-        "bot_blocked_or_evasive": False,
-        "sparse_or_js_page": False,
-        "meta_refresh_detected": False,
-        "has_password_field": False,
-        "has_credential_inputs": False,
-        "has_file_upload": False,
-        "external_form_actions": [],
-        "suspicious_form_actions": [],
-        "script_obfuscation_hits": [],
-        "hidden_iframes": 0,
-        "urgency_keywords_found": [],
-        "text_snippet": ""
-    }
-    if not url or not url.lower().startswith(("http://", "https://")):
-        return beh
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
-    try:
-        resp = requests.get(url, headers=headers, timeout=2.5, allow_redirects=True)
-        beh["http_status"] = resp.status_code
-        beh["final_url"] = resp.url or url
-        beh["redirect_count"] = len(resp.history or [])
-
-        orig_host = (urllib.parse.urlparse(url).hostname or "").lower()
-        final_host = (urllib.parse.urlparse(beh["final_url"]).hostname or "").lower()
-        if orig_host and final_host and orig_host != final_host:
-            beh["cross_domain_redirect"] = True
-
-        html = (resp.text or "")[:80000]
-        low_html = html.lower()
-
-        title_m = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
-        if title_m:
-            beh["title"] = re.sub(r"\s+", " ", title_m.group(1)).strip()[:120]
-
-        if resp.status_code in (403, 429, 503) or any(
-            k in low_html for k in ("cf-browser-verification", "checking your browser", "enable javascript and cookies", "captcha", "access denied")
-        ):
-            beh["bot_blocked_or_evasive"] = True
-
-        if re.search(r'<meta[^>]+http-equiv=["\']?refresh["\']?', low_html):
-            beh["meta_refresh_detected"] = True
-
-        visible_txt = re.sub(r"<script[^>]*>.*?</script>|<style[^>]*>.*?</style>|<[^>]+>", " ", html, flags=re.DOTALL | re.IGNORECASE)
-        visible_txt = re.sub(r"\s+", " ", visible_txt).strip()
-        beh["text_snippet"] = visible_txt[:300]
-        if len(visible_txt) < 80 and ("<script" in low_html or resp.status_code == 200):
-            beh["sparse_or_js_page"] = True
-
-        if re.search(r'type=["\']?password["\']?', low_html):
-            beh["has_password_field"] = True
-        if re.search(r'(?:name|id|placeholder)=["\']?[^"\']*(?:user|email|login|otp|card|cvv|pin|phone|mobile)', low_html):
-            beh["has_credential_inputs"] = True
-        if re.search(r'type=["\']?file["\']?', low_html):
-            beh["has_file_upload"] = True
-
-        for act in re.findall(r'<form[^>]*action=["\']([^"\']*)["\']', html, flags=re.IGNORECASE):
-            act_s = act.strip()
-            if act_s.startswith(("http://", "https://")):
-                act_host = (urllib.parse.urlparse(act_s).hostname or "").lower()
-                if act_host and final_host and act_host != final_host:
-                    beh["external_form_actions"].append(act_s)
-            elif act_s in ("", "#", "javascript:void(0)", "javascript:;"):
-                beh["suspicious_form_actions"].append(act_s or "<empty>")
-
-        obf_patterns = {
-            "eval(": "eval()",
-            "unescape(": "unescape()",
-            "fromcharcode": "String.fromCharCode",
-            "atob(": "atob()",
-            "document.write(": "document.write()"
-        }
-        for pat, label in obf_patterns.items():
-            if pat in low_html:
-                beh["script_obfuscation_hits"].append(label)
-
-        hidden_iframes = re.findall(r'<iframe[^>]+(?:display\s*:\s*none|visibility\s*:\s*hidden|width=["\']?0["\']?|height=["\']?0["\']?)', low_html)
-        beh["hidden_iframes"] = len(hidden_iframes)
-
-        urg_terms = ("urgent", "immediately", "suspended", "verify now", "account locked", "within 24 hours", "last warning")
-        beh["urgency_keywords_found"] = [t for t in urg_terms if t in low_html]
-    except Exception:
-        pass
-
-    return beh
-
-
 def build_and_enrich_intel(content_type: str, text_data: str, intel: dict, is_image: bool = False) -> dict:
     enriched = dict(intel or {})
     target_url = _extract_first_url(text_data)
@@ -349,13 +199,9 @@ def build_and_enrich_intel(content_type: str, text_data: str, intel: dict, is_im
     existing_heur.setdefault("gibberish_subdomains", gib_subs)
     existing_heur.setdefault("path_length", len(path))
     existing_heur.setdefault("url_entropy", round(_shannon_entropy(path + query), 2))
-
-    if "tls_valid" not in existing_ssl and not is_image:
-        existing_ssl["tls_valid"] = _check_tls_valid(host) if scheme == "https" else False
+    existing_ssl.setdefault("tls_valid", scheme == "https")
     existing_heur["ssl"] = existing_ssl
-
-    if not existing_age.get("checked") and not is_image:
-        existing_age = _get_domain_age_rdap(host)
+    existing_age.setdefault("checked", False)
     existing_heur["domain_age"] = existing_age
 
     qs = urllib.parse.parse_qs(query, keep_blank_values=True)
@@ -438,14 +284,7 @@ def build_and_enrich_intel(content_type: str, text_data: str, intel: dict, is_im
     existing_heur["path_context"] = existing_path
 
     enriched["heuristics"] = existing_heur
-
-    if existing_beh.get("http_status") is None and not existing_beh.get("final_url") and not is_image:
-        probed = _probe_http_behaviour(target_url)
-        for k, v in probed.items():
-            if k not in existing_beh or existing_beh[k] in (None, "", [], False, 0):
-                existing_beh[k] = v
-    else:
-        existing_beh.setdefault("final_url", target_url)
+    existing_beh.setdefault("final_url", target_url)
     enriched["behaviour"] = existing_beh
 
     return enriched
@@ -453,13 +292,13 @@ def build_and_enrich_intel(content_type: str, text_data: str, intel: dict, is_im
 
 def _prepare_image_for_vision(image_bytes: bytes) -> Image.Image:
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    max_dim = 768
+    max_dim = 640
     w, h = img.size
     if max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
         img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=75, optimize=True)
+    img.save(buf, format="JPEG", quality=70, optimize=True)
     buf.seek(0)
     return Image.open(buf)
 
@@ -1046,7 +885,7 @@ def _call_gemini_models(models: list[str], contents: list) -> str | None:
     return None
 
 
-def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = None):
+def _run_ai_pipeline_internal(prompt: str, deterministic_score: int, image_bytes: bytes = None):
     if image_bytes:
         image_prompt = (
             prompt
@@ -1089,7 +928,7 @@ def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = 
                         "temperature": 0.0,
                         "response_format": {"type": "json_object"}
                     },
-                    timeout=5
+                    timeout=4
                 )
                 if r.status_code == 200:
                     choices = r.json().get("choices") or []
@@ -1114,7 +953,7 @@ def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = 
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.0
                     },
-                    timeout=5
+                    timeout=4
                 )
                 if r.status_code == 200:
                     choices = r.json().get("choices") or []
@@ -1135,11 +974,24 @@ def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = 
     return None
 
 
+def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = None):
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(_run_ai_pipeline_internal, prompt, deterministic_score, image_bytes)
+            return fut.result(timeout=MAX_PIPELINE_SECONDS)
+    except FuturesTimeoutError:
+        print(f"[ScamSense AI Timeout] Exceeded {MAX_PIPELINE_SECONDS}s budget, switching to fast fallback.")
+        return None
+    except Exception as exc:
+        print(f"[ScamSense AI Wrapper Error] {exc}")
+        return None
+
+
 def fallback_forensics(content_type: str, text_data: str, intel: dict, score: int, reasons: list[str], is_image: bool = False) -> dict:
     if is_image and score < 45:
         score = 45
         reasons = list(reasons) + [
-            "Visual model response was unavailable—uploaded image marked SUSPICIOUS pending manual or verified inspection of files, QR/links, commands, and lures"
+            "Visual model response was unavailable or slow—uploaded image marked SUSPICIOUS pending manual or verified inspection of files, QR/links, commands, and lures"
         ]
 
     tier = get_tier(score)
@@ -1287,7 +1139,7 @@ def analyze_threat(content_type: str, text_data: str = "", image_bytes: bytes = 
     intel = build_and_enrich_intel(content_type, text_data, extra_intel, is_image=is_img)
     img_hash = hashlib.sha256(image_bytes).hexdigest() if image_bytes else "no_img"
     cache_key = hashlib.sha256(
-        f"v6.4:{content_type}:{text_data}:{img_hash}:{json.dumps(intel, sort_keys=True, default=str)}".encode()
+        f"v6.5:{content_type}:{text_data}:{img_hash}:{json.dumps(intel, sort_keys=True, default=str)}".encode()
     ).hexdigest()
 
     cached = RESULT_CACHE.get(cache_key)
@@ -1298,7 +1150,7 @@ def analyze_threat(content_type: str, text_data: str = "", image_bytes: bytes = 
     if is_img and det_score < 20:
         det_score = 20
 
-    compact_intel = json.dumps(intel, default=str)[:4500]
+    compact_intel = json.dumps(intel, default=str)[:3500]
 
     prompt = f"""
 You are a Principal Digital Forensics & Anti-Phishing Analyst for ScamSense.
@@ -1307,7 +1159,7 @@ Evaluate BOTH sender and body independently and together: a risky sender with ne
 Do not invent facts not present in the telemetry, and do not mention internal AI model names.
 
 Content Type: {content_type}
-User Input: {(text_data or "")[:1200]}
+User Input: {(text_data or "")[:1000]}
 Computed Baseline Score: {det_score}/100
 Observed Signals: {reasons}
 Telemetry JSON: {compact_intel}
