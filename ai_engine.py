@@ -3,8 +3,14 @@ import json
 import hashlib
 import io
 import re
+import math
 import time
+import base64
+import urllib.parse
+import ssl
+import socket
 import requests
+from datetime import datetime, timezone
 from google import genai
 from PIL import Image
 
@@ -17,6 +23,71 @@ gemini_client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
 RESULT_CACHE = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
+RDAP_CACHE = {}
+
+VISION_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+]
+
+TEXT_GEMINI_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+]
+
+HIGH_RISK_VISUAL_TOKENS = (
+    ".exe", ".apk", ".bat", ".ps1", ".vbs", ".scr", ".hta", ".jar",
+    "payload", "shellcode", "unsigned char buf", "bypass", "exploit",
+    "meterpreter", "reverse shell", "bind shell", "mimikatz", "ransomware",
+    "keylogger", "trojan", "dropper", "rat", "msfvenom", "nc -e", "powershell -enc"
+)
+
+MEDIUM_HIGH_VISUAL_TOKENS = (
+    "http.server", "directory listing", "index of /", "credential",
+    "password", "otp", "cvv", "pin", "upi://", "kyc", "verify account",
+    "claim prize", "free reward", "mod apk", "cheat", "hack tool"
+)
+
+SHORTENER_DOMAINS = {
+    "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly",
+    "rb.gy", "cutt.ly", "shorturl.at", "tiny.cc", "bl.ink", "rebrand.ly", "lnkd.in"
+}
+
+TUNNEL_OR_CLOUD_HOSTS = (
+    "ngrok", "trycloudflare.com", "loca.lt", "serveo.net", "pages.dev",
+    "onrender.com", "herokuapp.com", "vercel.app", "netlify.app", "web.app",
+    "firebaseapp.com", "github.io", "glitch.me", "repl.co", "workers.dev"
+)
+
+SCHEDULING_OR_FORM_HOSTS = (
+    "calendly.com", "forms.gle", "docs.google.com", "typeform.com", "jotform.com"
+)
+
+RISKY_TLDS = {
+    ".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".click", ".loan",
+    ".work", ".date", ".racing", ".party", ".country", ".stream", ".download",
+    ".rest", ".icu", ".buzz", ".monster", ".surf", ".cyou"
+}
+
+APK_CHEAT_TOKENS = (
+    "apk", "mod", "cheat", "hack", "aimbot", "wallhack", "esp", "panel",
+    "injector", "cracked", "free-fire", "bgmi", "pubg"
+)
+
+LOGIN_LURE_TOKENS = (
+    "login", "log-in", "signin", "sign-in", "verify", "verification",
+    "account", "password", "reset", "security", "kyc", "wallet", "auth",
+    "update", "confirm", "session", "invoice", "billing"
+)
+
+BRAND_KEYWORDS = (
+    "google", "facebook", "instagram", "whatsapp", "paypal", "apple", "microsoft",
+    "amazon", "netflix", "bank", "sbi", "hdfc", "icici", "axis", "paytm", "upi"
+)
 
 
 def get_tier(score: int) -> str:
@@ -33,15 +104,404 @@ def _extract_email_from_text(txt: str) -> str:
     return m.group(0).lower() if m else ""
 
 
+def _extract_first_url(txt: str) -> str:
+    if not txt:
+        return ""
+    m = re.search(r"https?://[^\s<>\"']+", txt.strip(), flags=re.IGNORECASE)
+    if m:
+        return m.group(0).strip()
+    m2 = re.search(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?", txt.strip(), flags=re.IGNORECASE)
+    if m2:
+        cand = m2.group(0).strip()
+        if "@" not in cand.split("/")[0]:
+            return "https://" + cand
+    return ""
+
+
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    freq = {}
+    for ch in s:
+        freq[ch] = freq.get(ch, 0) + 1
+    n = float(len(s))
+    return -sum((c / n) * math.log2(c / n) for c in freq.values())
+
+
+def _is_gibberish_label(label: str) -> bool:
+    clean = re.sub(r"[^a-z0-9]", "", (label or "").lower())
+    if len(clean) < 7:
+        return False
+    vowels = sum(1 for c in clean if c in "aeiou")
+    digits = sum(1 for c in clean if c.isdigit())
+    ent = _shannon_entropy(clean)
+    has_mixed_digits_letters = digits >= 2 and any(c.isalpha() for c in clean)
+    low_vowel_ratio = (vowels / float(len(clean))) < 0.22 and len(clean) >= 8
+    return bool(ent >= 3.2 and (has_mixed_digits_letters or low_vowel_ratio or len(clean) >= 11))
+
+
+def _get_domain_age_rdap(domain: str) -> dict:
+    dom = (domain or "").lower().strip().lstrip("www.")
+    if not dom or re.match(r"^\d{1,3}(\.\d{1,3}){3}$", dom):
+        return {"checked": False, "is_newly_registered": False, "age_days": None, "created_date": None}
+
+    now_ts = time.time()
+    cached = RDAP_CACHE.get(dom)
+    if cached and (now_ts - cached[0]) < 86400:
+        return cached[1]
+
+    parts = dom.split(".")
+    root_dom = ".".join(parts[-2:]) if len(parts) >= 2 else dom
+
+    info = {"checked": False, "is_newly_registered": False, "age_days": None, "created_date": None}
+    try:
+        r = requests.get(f"https://rdap.org/domain/{root_dom}", timeout=5, headers={"Accept": "application/rdap+json"})
+        if r.status_code == 200:
+            payload = r.json()
+            for ev in payload.get("events") or []:
+                if (ev.get("eventAction") or "").lower() == "registration" and ev.get("eventDate"):
+                    dt_str = ev["eventDate"]
+                    dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    age_days = max(0, int((datetime.now(timezone.utc) - dt).days))
+                    info = {
+                        "checked": True,
+                        "is_newly_registered": age_days <= 90,
+                        "age_days": age_days,
+                        "created_date": dt.date().isoformat()
+                    }
+                    break
+    except Exception:
+        pass
+
+    RDAP_CACHE[dom] = (now_ts, info)
+    return info
+
+
+def _check_tls_valid(host: str) -> bool:
+    if not host or re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host):
+        return False
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=4) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                ssock.getpeercert()
+                return True
+    except Exception:
+        return False
+
+
+def _probe_http_behaviour(url: str) -> dict:
+    beh = {
+        "http_status": None,
+        "final_url": url,
+        "redirect_count": 0,
+        "cross_domain_redirect": False,
+        "title": "",
+        "bot_blocked_or_evasive": False,
+        "sparse_or_js_page": False,
+        "meta_refresh_detected": False,
+        "has_password_field": False,
+        "has_credential_inputs": False,
+        "has_file_upload": False,
+        "external_form_actions": [],
+        "suspicious_form_actions": [],
+        "script_obfuscation_hits": [],
+        "hidden_iframes": 0,
+        "urgency_keywords_found": [],
+        "text_snippet": ""
+    }
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return beh
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=7, allow_redirects=True)
+        beh["http_status"] = resp.status_code
+        beh["final_url"] = resp.url or url
+        beh["redirect_count"] = len(resp.history or [])
+
+        orig_host = (urllib.parse.urlparse(url).hostname or "").lower()
+        final_host = (urllib.parse.urlparse(beh["final_url"]).hostname or "").lower()
+        if orig_host and final_host and orig_host != final_host:
+            beh["cross_domain_redirect"] = True
+
+        html = resp.text or ""
+        low_html = html.lower()
+
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
+        if title_m:
+            beh["title"] = re.sub(r"\s+", " ", title_m.group(1)).strip()[:120]
+
+        if resp.status_code in (403, 429, 503) or any(
+            k in low_html for k in ("cf-browser-verification", "checking your browser", "enable javascript and cookies", "captcha", "access denied")
+        ):
+            beh["bot_blocked_or_evasive"] = True
+
+        if re.search(r'<meta[^>]+http-equiv=["\']?refresh["\']?', low_html):
+            beh["meta_refresh_detected"] = True
+
+        visible_txt = re.sub(r"<script[^>]*>.*?</script>|<style[^>]*>.*?</style>|<[^>]+>", " ", html, flags=re.DOTALL | re.IGNORECASE)
+        visible_txt = re.sub(r"\s+", " ", visible_txt).strip()
+        beh["text_snippet"] = visible_txt[:400]
+        if len(visible_txt) < 80 and ("<script" in low_html or resp.status_code == 200):
+            beh["sparse_or_js_page"] = True
+
+        if re.search(r'type=["\']?password["\']?', low_html):
+            beh["has_password_field"] = True
+        if re.search(r'(?:name|id|placeholder)=["\']?[^"\']*(?:user|email|login|otp|card|cvv|pin|phone|mobile)', low_html):
+            beh["has_credential_inputs"] = True
+        if re.search(r'type=["\']?file["\']?', low_html):
+            beh["has_file_upload"] = True
+
+        for act in re.findall(r'<form[^>]*action=["\']([^"\']*)["\']', html, flags=re.IGNORECASE):
+            act_s = act.strip()
+            if act_s.startswith(("http://", "https://")):
+                act_host = (urllib.parse.urlparse(act_s).hostname or "").lower()
+                if act_host and final_host and act_host != final_host:
+                    beh["external_form_actions"].append(act_s)
+            elif act_s in ("", "#", "javascript:void(0)", "javascript:;"):
+                beh["suspicious_form_actions"].append(act_s or "<empty>")
+
+        obf_patterns = {
+            "eval(": "eval()",
+            "unescape(": "unescape()",
+            "fromcharcode": "String.fromCharCode",
+            "atob(": "atob()",
+            "document.write(": "document.write()"
+        }
+        for pat, label in obf_patterns.items():
+            if pat in low_html:
+                beh["script_obfuscation_hits"].append(label)
+
+        hidden_iframes = re.findall(r'<iframe[^>]+(?:display\s*:\s*none|visibility\s*:\s*hidden|width=["\']?0["\']?|height=["\']?0["\']?)', low_html)
+        beh["hidden_iframes"] = len(hidden_iframes)
+
+        urg_terms = ("urgent", "immediately", "suspended", "verify now", "account locked", "within 24 hours", "last warning")
+        beh["urgency_keywords_found"] = [t for t in urg_terms if t in low_html]
+    except Exception:
+        pass
+
+    return beh
+
+
+def build_and_enrich_intel(content_type: str, text_data: str, intel: dict) -> dict:
+    enriched = dict(intel or {})
+    target_url = _extract_first_url(text_data)
+    if not target_url and isinstance(enriched.get("behaviour"), dict):
+        target_url = _extract_first_url(enriched["behaviour"].get("final_url") or "")
+
+    if not target_url:
+        return enriched
+
+    parsed = urllib.parse.urlparse(target_url)
+    host = (parsed.hostname or "").lower().strip()
+    scheme = (parsed.scheme or "https").lower()
+    path = parsed.path or "/"
+    query = parsed.query or ""
+    frag = parsed.fragment or ""
+
+    existing_heur = dict(enriched.get("heuristics") or {})
+    existing_beh = dict(enriched.get("behaviour") or {})
+    existing_path = dict(existing_heur.get("path_context") or {})
+    existing_wrap = dict(existing_heur.get("wrapper_cloak") or {})
+    existing_oauth = dict(existing_heur.get("oauth_analysis") or {})
+    existing_age = dict(existing_heur.get("domain_age") or {})
+    existing_ssl = dict(existing_heur.get("ssl") or {})
+
+    is_ip = bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host))
+    host_labels = [p for p in host.split(".") if p] if host and not is_ip else []
+    sub_labels = host_labels[:-2] if len(host_labels) > 2 else []
+    gib_subs = [lbl for lbl in sub_labels if _is_gibberish_label(lbl)]
+
+    tld = f".{host_labels[-1]}" if len(host_labels) >= 2 else ""
+    risky_tld = tld in RISKY_TLDS
+    is_punycode = "xn--" in host or any(p.startswith("xn--") for p in host_labels)
+    has_at_trap = "@" in (parsed.netloc or "")
+    tunnel_cloud = any(tok in host for tok in TUNNEL_OR_CLOUD_HOSTS)
+    sched_form = any(tok in host for tok in SCHEDULING_OR_FORM_HOSTS)
+
+    segs = [s for s in path.split("/") if s]
+    gib_segs = [s for s in segs if _is_gibberish_label(s)]
+    low_full = f"{host}{path}?{query}#{frag}".lower()
+
+    apk_hits = [tok.strip() for tok in APK_CHEAT_TOKENS if tok.strip() in low_full]
+    login_hits = [tok for tok in LOGIN_LURE_TOKENS if tok in low_full]
+
+    root_dom = ".".join(host_labels[-2:]) if len(host_labels) >= 2 else host
+    brand_mismatches = [b for b in BRAND_KEYWORDS if b in low_full and b not in root_dom]
+
+    is_shortener = root_dom in SHORTENER_DOMAINS or host in SHORTENER_DOMAINS
+    has_short_code = bool(is_shortener and len(segs) >= 1 and len(segs[0]) >= 3)
+    has_shared_user_path = bool(
+        re.search(r"/(?:u|user|users|profile|s|share|shared|d|drive|view|c|channel|form|d/e)/[^/]+", path, flags=re.IGNORECASE)
+    )
+
+    if "domain" not in existing_heur:
+        existing_heur["domain"] = host
+    if "protocol" not in existing_heur:
+        existing_heur["protocol"] = scheme.upper()
+    if "is_ip_host" not in existing_heur:
+        existing_heur["is_ip_host"] = is_ip
+    if "is_punycode" not in existing_heur:
+        existing_heur["is_punycode"] = is_punycode
+    if "has_at_trap" not in existing_heur:
+        existing_heur["has_at_trap"] = has_at_trap
+    if "risky_tld" not in existing_heur:
+        existing_heur["risky_tld"] = risky_tld
+    if "tunnel_or_cloud_host" not in existing_heur:
+        existing_heur["tunnel_or_cloud_host"] = tunnel_cloud
+    if "subdomain_count" not in existing_heur:
+        existing_heur["subdomain_count"] = len(sub_labels)
+    if "gibberish_subdomains" not in existing_heur:
+        existing_heur["gibberish_subdomains"] = gib_subs
+    if "path_length" not in existing_heur:
+        existing_heur["path_length"] = len(path)
+    if "url_entropy" not in existing_heur:
+        existing_heur["url_entropy"] = round(_shannon_entropy(path + query), 2)
+
+    if "tls_valid" not in existing_ssl:
+        existing_ssl["tls_valid"] = _check_tls_valid(host) if scheme == "https" else False
+    existing_heur["ssl"] = existing_ssl
+
+    if not existing_age.get("checked"):
+        existing_age = _get_domain_age_rdap(host)
+    existing_heur["domain_age"] = existing_age
+
+    qs = urllib.parse.parse_qs(query, keep_blank_values=True)
+    ext_wrapped = []
+    nested_wrapped = False
+    decoded_b64_lures = []
+    double_encoded = "%25" in low_full
+
+    for k, vals in qs.items():
+        for v in vals:
+            low_v = v.lower()
+            if re.search(r"https?%3a//|https?://", low_v):
+                nested_wrapped = True
+                m_u = re.search(r"https?://([a-z0-9.-]+)", urllib.parse.unquote(v), flags=re.IGNORECASE)
+                if m_u and m_u.group(1).lower() != host:
+                    ext_wrapped.append(m_u.group(1).lower())
+            if len(v) >= 12 and re.match(r"^[A-Za-z0-9+/=_-]+$", v):
+                try:
+                    padded = v + "=" * ((4 - len(v) % 4) % 4)
+                    dec = base64.urlsafe_b64decode(padded).decode("utf-8", errors="ignore").lower()
+                    if any(tok in dec for tok in ("http", "login", "verify", "password", "otp", "upi")):
+                        decoded_b64_lures.append(k)
+                except Exception:
+                    pass
+
+    if "external_wrapped_hosts" not in existing_wrap:
+        existing_wrap["external_wrapped_hosts"] = list(dict.fromkeys(ext_wrapped))
+    if "has_nested_wrapped_url" not in existing_wrap:
+        existing_wrap["has_nested_wrapped_url"] = nested_wrapped
+    if "decoded_base64_lures" not in existing_wrap:
+        existing_wrap["decoded_base64_lures"] = decoded_b64_lures
+    if "double_encoded_url" not in existing_wrap:
+        existing_wrap["double_encoded_url"] = double_encoded
+    if "has_fragment_payload" not in existing_wrap:
+        existing_wrap["has_fragment_payload"] = len(frag) >= 24
+    existing_heur["wrapper_cloak"] = existing_wrap
+
+    red_keys = {"redirect", "redirect_uri", "redirect_url", "next", "return", "return_url", "url", "dest", "destination", "target", "goto"}
+    ext_red = []
+    susp_params = []
+    smuggle_hits = []
+    b64_query = False
+    risky_scopes = []
+
+    for k, vals in qs.items():
+        lk = k.lower()
+        if lk in red_keys or "redirect" in lk or "url" in lk:
+            smuggle_hits.append(k)
+        for v in vals:
+            lv = v.lower()
+            if lv.startswith(("javascript:", "data:", "vbscript:")):
+                susp_params.append(f"{k}={v[:30]}")
+            if lk in red_keys and lv.startswith(("http://", "https://")):
+                rh = (urllib.parse.urlparse(lv).hostname or "").lower()
+                if rh and rh != host:
+                    ext_red.append(v[:80])
+            if len(v) >= 16 and re.match(r"^[A-Za-z0-9+/_-]{16,}={0,2}$", v):
+                b64_query = True
+            for sc in ("mail", "drive", "admin", "write", "offline_access", "openid", "profile", "email"):
+                if sc in lv and sc not in risky_scopes:
+                    risky_scopes.append(sc)
+
+    is_oauth = any(tok in low_full for tok in ("/oauth", "oauth2", "/authorize", "client_id=", "redirect_uri="))
+    if "external_redirect_params" not in existing_oauth:
+        existing_oauth["external_redirect_params"] = ext_red
+    if "suspicious_param_values" not in existing_oauth:
+        existing_oauth["suspicious_param_values"] = susp_params
+    if "risky_oauth_scopes" not in existing_oauth:
+        existing_oauth["risky_oauth_scopes"] = risky_scopes
+    if "is_oauth_or_auth_flow" not in existing_oauth:
+        existing_oauth["is_oauth_or_auth_flow"] = is_oauth
+    if "has_truncated_ellipsis" not in existing_oauth:
+        existing_oauth["has_truncated_ellipsis"] = "..." in target_url or "…" in target_url
+    if "smuggle_or_affiliate_params" not in existing_oauth:
+        existing_oauth["smuggle_or_affiliate_params"] = list(dict.fromkeys(smuggle_hits))
+    if "has_base64_query_blob" not in existing_oauth:
+        existing_oauth["has_base64_query_blob"] = b64_query
+    existing_heur["oauth_analysis"] = existing_oauth
+
+    if "apk_or_cheat_lure_tokens" not in existing_path:
+        existing_path["apk_or_cheat_lure_tokens"] = apk_hits
+    if "gibberish_path_segments" not in existing_path:
+        existing_path["gibberish_path_segments"] = gib_segs
+    if "login_or_lure_tokens" not in existing_path:
+        existing_path["login_or_lure_tokens"] = login_hits
+    if "lure_on_ugc_or_profile_path" not in existing_path:
+        existing_path["lure_on_ugc_or_profile_path"] = bool(login_hits and has_shared_user_path)
+    if "lure_on_tunnel_or_cloud_host" not in existing_path:
+        existing_path["lure_on_tunnel_or_cloud_host"] = bool(login_hits and tunnel_cloud)
+    if "has_short_code" not in existing_path:
+        existing_path["has_short_code"] = has_short_code
+    if "is_url_shortener" not in existing_path:
+        existing_path["is_url_shortener"] = is_shortener
+    if "has_shared_user_path" not in existing_path:
+        existing_path["has_shared_user_path"] = has_shared_user_path
+    if "is_scheduling_or_form_host" not in existing_path:
+        existing_path["is_scheduling_or_form_host"] = sched_form
+    if "brand_mismatch_tokens" not in existing_path:
+        existing_path["brand_mismatch_tokens"] = brand_mismatches
+    if "has_double_dash_trick" not in existing_path:
+        existing_path["has_double_dash_trick"] = "--" in host or "--" in path
+    if "encoded_percent_count" not in existing_path:
+        existing_path["encoded_percent_count"] = low_full.count("%")
+    existing_heur["path_context"] = existing_path
+
+    enriched["heuristics"] = existing_heur
+
+    if existing_beh.get("http_status") is None and not existing_beh.get("final_url"):
+        probed = _probe_http_behaviour(target_url)
+        for k, v in probed.items():
+            if k not in existing_beh or existing_beh[k] in (None, "", [], False, 0):
+                existing_beh[k] = v
+    else:
+        existing_beh.setdefault("final_url", target_url)
+    enriched["behaviour"] = existing_beh
+
+    return enriched
+
+
+def _extract_email_from_text(txt: str) -> str:
+    m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", (txt or "").strip())
+    return m.group(0).lower() if m else ""
+
+
 def _prepare_image_for_vision(image_bytes: bytes) -> Image.Image:
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    max_dim = 768
+    max_dim = 1024
     w, h = img.size
     if max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
         img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=75, optimize=True)
+    img.save(buf, format="JPEG", quality=80, optimize=True)
     buf.seek(0)
     return Image.open(buf)
 
@@ -220,14 +680,24 @@ def compute_behavioral_score(content_type: str, text_data: str, intel: dict) -> 
     )
     payment_upi_hits = [tok for tok in payment_upi_tokens if tok in full_target_blob]
     if "upi://" in full_target_blob:
-        score += 42
-        reasons.append("Direct UPI payment URI detected in payload—verify recipient and amount carefully before proceeding")
+        score += 46
+        reasons.append("Direct UPI payment URI detected in payload—verify recipient, amount, and intent carefully before proceeding")
     elif len(payment_upi_hits) >= 2:
         score += 32
         reasons.append(f"Payment/UPI/refund/bank lure keywords detected ({', '.join(payment_upi_hits[:4])})")
     elif len(payment_upi_hits) == 1:
         score += 22
         reasons.append(f"Payment/UPI/refund lure keyword detected ({payment_upi_hits[0]})")
+
+    if "qr" in (content_type or "").lower() and (
+        path_ctx.get("has_short_code")
+        or path_ctx.get("is_url_shortener")
+        or wrap_info.get("has_nested_wrapped_url")
+        or oauth_info.get("external_redirect_params")
+        or int(beh.get("redirect_count") or 0) >= 1
+    ):
+        score += 22
+        reasons.append("QR payload uses shortener, redirect chain, or wrapped destination that hides the final landing target")
 
     if path_ctx.get("has_short_code"):
         score += 32
@@ -519,19 +989,20 @@ def compute_behavioral_score(content_type: str, text_data: str, intel: dict) -> 
     return final_score, reasons
 
 
-def _detect_visual_threat_cues_from_text(text_blob: str) -> list[str]:
+def _detect_visual_threat_cues_from_text(text_blob: str) -> tuple[list[str], int]:
     low = (text_blob or "").lower()
-    return [
-        tok for tok in (
-            ".exe", ".apk", ".bat", ".ps1", ".vbs", "payload", "shellcode",
-            "unsigned char buf", "bypass", "exploit", "meterpreter",
-            "reverse shell", "http.server", "directory listing"
-        )
-        if tok in low
-    ]
+    high_hits = [tok for tok in HIGH_RISK_VISUAL_TOKENS if tok in low]
+    med_hits = [tok for tok in MEDIUM_HIGH_VISUAL_TOKENS if tok in low]
+    all_hits = high_hits + [m for m in med_hits if m not in high_hits]
+
+    if high_hits:
+        return all_hits, 72
+    if med_hits:
+        return all_hits, 54
+    return [], 0
 
 
-def parse_ai_json(raw_text: str, deterministic_score: int) -> dict:
+def parse_ai_json(raw_text: str, deterministic_score: int, is_image: bool = False) -> dict:
     cleaned = (raw_text or "").strip()
     if "```" in cleaned:
         m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
@@ -548,13 +1019,20 @@ def parse_ai_json(raw_text: str, deterministic_score: int) -> dict:
     combined_narrative = " ".join([
         str(parsed.get("what_was_detected") or ""),
         str(parsed.get("why_suspicious") or ""),
+        str(parsed.get("how_affects_user") or ""),
         str(parsed.get("evidence") or "")
     ])
-    visual_cues = _detect_visual_threat_cues_from_text(combined_narrative)
+    visual_cues, cue_floor = _detect_visual_threat_cues_from_text(combined_narrative)
 
     if visual_cues:
-        cued_floor = 65 if any(k in visual_cues for k in (".exe", ".apk", "payload", "shellcode", "unsigned char buf", "bypass", "exploit", "meterpreter")) else 48
-        final_score = max(deterministic_score, cued_floor, int(round(0.35 * deterministic_score + 0.65 * ai_score)))
+        final_score = max(
+            deterministic_score,
+            cue_floor,
+            ai_score,
+            int(round(0.35 * deterministic_score + 0.65 * ai_score))
+        )
+    elif is_image and ai_score > 30:
+        final_score = max(deterministic_score, ai_score)
     else:
         final_score = max(deterministic_score, int(round(0.68 * deterministic_score + 0.32 * ai_score)))
 
@@ -564,8 +1042,8 @@ def parse_ai_json(raw_text: str, deterministic_score: int) -> dict:
     steps = parsed.get("how_to_stay_safe")
     if not isinstance(steps, list) or not steps:
         steps = [
-            "Do not reply with personal details, OTPs, or passwords or click links from an unexpected email sender.",
-            "Verify the sender independently through the official website or known contact channel before taking action."
+            "Do not execute files, enter credentials/OTPs, or click links from unverified sources.",
+            "Verify the file, command, or sender independently through a trusted and official source."
         ]
 
     return {
@@ -573,11 +1051,11 @@ def parse_ai_json(raw_text: str, deterministic_score: int) -> dict:
         "classification": tier,
         "what_was_detected": str(
             parsed.get("what_was_detected")
-            or "Target/sender analyzed for email authentication, domain age, brand spoofing, shortener/wrapper deception, and threat signals."
+            or "Target/sender/image analyzed for authentication, domain age, brand spoofing, shortener/wrapper deception, visual artifacts, and threat signals."
         ).strip(),
         "why_suspicious": str(
             parsed.get("why_suspicious")
-            or "Evaluated source email signals, domain reputation, shortener/wrapped targets, and structural/behavioral indicators."
+            or "Evaluated source signals, domain reputation, shortener/wrapped targets, visual cues, and structural/behavioral indicators."
         ).strip(),
         "how_affects_user": str(
             parsed.get("how_affects_user")
@@ -588,36 +1066,54 @@ def parse_ai_json(raw_text: str, deterministic_score: int) -> dict:
     }
 
 
+def _call_gemini_models(models: list[str], contents: list) -> str | None:
+    if not gemini_client:
+        return None
+    for model_name in models:
+        try:
+            res = gemini_client.models.generate_content(
+                model=model_name,
+                contents=contents
+            )
+            raw_txt = getattr(res, "text", None)
+            if raw_txt and raw_txt.strip():
+                return raw_txt
+        except Exception as exc:
+            err_str = str(exc)
+            if "404" in err_str or "NOT_FOUND" in err_str:
+                print(f"[ScamSense Model Unavailable:{model_name}] Skipping deprecated/unavailable model.")
+            else:
+                print(f"[ScamSense Gemini Error:{model_name}] {exc}")
+            continue
+    return None
+
+
 def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = None):
-    if image_bytes and gemini_client:
+    if image_bytes:
         image_prompt = (
             prompt
-            + "\n\nIMAGE FORENSICS RULE: Inspect all visible text, filenames, commands, and UI/terminal elements accurately. "
-            "If the image is a normal, benign screenshot/photo with no executables/payloads/exploits/bypasses/credential traps/scam lures, keep it SAFE (0-25). "
-            "If the image shows executable/payload files (.exe, .apk, .bat, .ps1, .vbs, 'payload', shellcode/byte arrays), "
-            "HTTP file hosting/directory listing of executables or bypass/exploit scripts, or suspicious command activity, "
-            "assign SUSPICIOUS (45-60) or HIGH RISK (65-95) and state the exact observed filenames/commands."
+            + "\n\nSTRICT IMAGE & QR FORENSICS RULE: Inspect ALL visible text, QR codes/barcodes/URIs, filenames, extensions, "
+            "terminal/console commands, URLs, payment prompts, and UI elements carefully.\n"
+            "- If the image contains a QR code or tricky/obscured visual/text payload, attempt to read/extract its exact text/URL/UPI/redirect "
+            "and evaluate hidden destinations, shorteners, payment lures, or suspicious parameters.\n"
+            "- If the image clearly shows executable/script/payload files (.exe, .apk, .bat, .ps1, .vbs, .scr, .jar), "
+            "payloads/shellcode/byte arrays, exploit/bypass tools, reverse/bind shells, credential/OTP/UPI lures, or suspicious "
+            "command/file-hosting activity, DO NOT classify as SAFE. Assign SUSPICIOUS (45-60) or HIGH RISK (65-95) and explicitly state "
+            "the exact filenames, commands, QR contents, or threat indicators seen in the image.\n"
+            "- Only assign SAFE (0-25) when the image is clearly benign with zero executables, payloads, exploits, lures, or suspicious commands."
         )
-        prepared_img = None
         try:
             prepared_img = _prepare_image_for_vision(image_bytes)
         except Exception as exc:
             print(f"[ScamSense Vision Prep Error] {exc}")
             return None
 
-        for model_name in ["gemini-2.5-flash-lite", "gemini-2.5-flash"]:
+        raw_txt = _call_gemini_models(VISION_MODELS, [image_prompt, prepared_img])
+        if raw_txt:
             try:
-                res = gemini_client.models.generate_content(
-                    model=model_name,
-                    contents=[image_prompt, prepared_img],
-                    config={"temperature": 0.0}
-                )
-                raw_txt = getattr(res, "text", None)
-                if raw_txt:
-                    return parse_ai_json(raw_txt, deterministic_score)
+                return parse_ai_json(raw_txt, deterministic_score, is_image=True)
             except Exception as exc:
-                print(f"[ScamSense Vision Error:{model_name}] {exc}")
-                continue
+                print(f"[ScamSense Vision JSON Parse Error] {exc}")
         return None
 
     if GROQ_KEY:
@@ -642,7 +1138,7 @@ def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = 
                     if choices:
                         content = (choices[0].get("message") or {}).get("content")
                         if content:
-                            return parse_ai_json(content, deterministic_score)
+                            return parse_ai_json(content, deterministic_score, is_image=False)
             except Exception:
                 continue
 
@@ -667,28 +1163,27 @@ def run_ai_pipeline(prompt: str, deterministic_score: int, image_bytes: bytes = 
                     if choices:
                         content = (choices[0].get("message") or {}).get("content")
                         if content:
-                            return parse_ai_json(content, deterministic_score)
+                            return parse_ai_json(content, deterministic_score, is_image=False)
             except Exception:
                 continue
 
-    if gemini_client:
-        for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
-            try:
-                res = gemini_client.models.generate_content(
-                    model=model_name,
-                    contents=[prompt],
-                    config={"temperature": 0.0}
-                )
-                raw_txt = getattr(res, "text", None)
-                if raw_txt:
-                    return parse_ai_json(raw_txt, deterministic_score)
-            except Exception:
-                continue
+    raw_txt = _call_gemini_models(TEXT_GEMINI_MODELS, [prompt])
+    if raw_txt:
+        try:
+            return parse_ai_json(raw_txt, deterministic_score, is_image=False)
+        except Exception as exc:
+            print(f"[ScamSense Text JSON Parse Error] {exc}")
 
     return None
 
 
 def fallback_forensics(content_type: str, text_data: str, intel: dict, score: int, reasons: list[str], is_image: bool = False) -> dict:
+    if is_image and score < 45:
+        score = 45
+        reasons = list(reasons) + [
+            "Visual model response was unavailable—uploaded image marked SUSPICIOUS pending manual or verified inspection of files, QR/links, commands, and lures"
+        ]
+
     tier = get_tier(score)
     email_src = (intel or {}).get("source_email_forensics") or {}
 
@@ -757,10 +1252,10 @@ def fallback_forensics(content_type: str, text_data: str, intel: dict, score: in
     path_ctx = heur.get("path_context") or {}
     dom_age = heur.get("domain_age") or {}
 
-    domain = heur.get("domain") or "Target Payload"
+    domain = heur.get("domain") or ("Uploaded Image" if is_image else "Target Payload")
     proto = heur.get("protocol") or "N/A"
     final_url = beh.get("final_url") or text_data or "N/A"
-    title = beh.get("title") or "Protected / JS-rendered / wrapped page"
+    title = beh.get("title") or ("Image / QR / Screenshot Artifact" if is_image else "Protected / JS-rendered / wrapped page")
     redirects = int(beh.get("redirect_count") or 0)
     tls_ok = ssl_info.get("tls_valid")
     age_str = f"{dom_age.get('age_days')} days" if dom_age.get("age_days") is not None else "Unknown"
@@ -787,23 +1282,23 @@ def fallback_forensics(content_type: str, text_data: str, intel: dict, score: in
     else:
         what_detected = (
             f"Shield inspection of {content_type} targeting '{domain}' ({proto}, age: {age_str}) "
-            f"flagged shortener/APK/lure, shared-path, structural, subdomain/path, wrapper, visual/image, or live-page risk signals (HTTP: {beh.get('http_status') or 'Blocked/Timeout'}, redirects: {redirects})."
+            f"flagged shortener/APK/lure, shared-path, structural, subdomain/path, wrapper, visual/QR/image, or live-page risk signals (HTTP: {beh.get('http_status') or 'Blocked/Timeout'}, redirects: {redirects})."
         )
         why_text = (
-            f"{'; '.join(reasons)}. Attackers frequently hide phishing, payload/executable files, or scam lures behind URL shorteners, legitimate-looking domains, "
+            f"{'; '.join(reasons)}. Attackers frequently hide phishing, payload/executable files, payment/UPI lures, or scam destinations behind QR codes, URL shorteners, legitimate-looking domains, "
             f"user-created/shared paths, randomized subdomains, wrapped links, or unverified image/terminal content."
         )
         impact_text = (
-            "High risk of malware/spyware infection, credential theft, session hijacking, account takeover, or deceptive redirection "
-            "if you trust unverified files, payloads, or links blindly."
+            "High risk of malware/spyware infection, credential theft, session hijacking, account takeover, financial/UPI fraud, or deceptive redirection "
+            "if you trust unverified QR codes, files, payloads, or links blindly."
         )
         evidence_text = (
             f"Score: {score}/100 | Host: {domain} | Shortener: {path_ctx.get('is_url_shortener')} | "
             f"Shared Path: {path_ctx.get('has_shared_user_path')} | Final URL: {final_url}"
         )
         safe_steps = [
-            "Stop and do NOT execute/download unfamiliar files, payloads, or scripts, or share sensitive details from unverified sources.",
-            "Verify the file or screenshot context carefully and use trusted, isolated environments before inspecting suspicious artifacts."
+            "Stop and do NOT pay, scan/open unfamiliar QR links, execute/download unfamiliar files, or share sensitive details from unverified sources.",
+            "Verify the destination, QR payload, or screenshot context carefully through official channels before proceeding."
         ]
 
     return {
@@ -830,10 +1325,10 @@ def _cleanup_cache():
 
 def analyze_threat(content_type: str, text_data: str = "", image_bytes: bytes = None, extra_intel: dict = None) -> dict:
     _cleanup_cache()
-    intel = extra_intel or {}
+    intel = build_and_enrich_intel(content_type, text_data, extra_intel)
     img_hash = hashlib.sha256(image_bytes).hexdigest() if image_bytes else "no_img"
     cache_key = hashlib.sha256(
-        f"v5.9:{content_type}:{text_data}:{img_hash}:{json.dumps(intel, sort_keys=True, default=str)}".encode()
+        f"v6.3:{content_type}:{text_data}:{img_hash}:{json.dumps(intel, sort_keys=True, default=str)}".encode()
     ).hexdigest()
 
     cached = RESULT_CACHE.get(cache_key)
@@ -841,14 +1336,14 @@ def analyze_threat(content_type: str, text_data: str = "", image_bytes: bytes = 
         return cached[1]
 
     det_score, reasons = compute_behavioral_score(content_type, text_data, intel)
-    if image_bytes and det_score < 16:
-        det_score = 16
+    if image_bytes and det_score < 20:
+        det_score = 20
 
     compact_intel = json.dumps(intel, default=str)[:6000]
 
     prompt = f"""
 You are a Principal Digital Forensics & Anti-Phishing Analyst for ScamSense.
-Perform a strict, zero-trust forensic analysis using ONLY the observed telemetry, source email address forensics (MX/SPF/DMARC, domain age, disposable/free-provider impersonation, brand/Punycode spoofing), body content/lures/links, URL shortener/APK/cheat/mod/UPI lure indicators, shared/user-generated path checks, TLD-independent subdomain/path checks, wrapper/cloak inspection, RDAP domain age, URL path/query/OAuth inspection, form/script/meta-refresh/redirect/bot-challenge behavior, image/screenshot visual cues, and user input.
+Perform a strict, zero-trust forensic analysis using ONLY the observed telemetry, source email address forensics (MX/SPF/DMARC, domain age, disposable/free-provider impersonation, brand/Punycode spoofing), body content/lures/links/QR payloads, URL shortener/APK/cheat/mod/UPI lure indicators, shared/user-generated path checks, TLD-independent subdomain/path checks, wrapper/cloak inspection, RDAP domain age, URL path/query/OAuth inspection, form/script/meta-refresh/redirect/bot-challenge behavior, image/QR/screenshot visual cues, and user input.
 Evaluate BOTH sender and body independently and together: a risky sender with neutral body text is still risky, and a normal-looking sender with phishing/OTP/urgency/UPI/malicious links in the body is also risky.
 Do not invent facts not present in the telemetry, and do not mention internal AI model names.
 
@@ -863,10 +1358,10 @@ Return ONLY valid JSON:
 {{
     "risk_score": <integer 0-100 consistent with observed evidence>,
     "classification": "<SAFE HIGH RISK SUSPICIOUS |>",
-    "what_was_detected": "<2-3 clear sentences detailing the source email/outer/short target, DNS/domain age, body text/lures, shared/user path, APK/lure/UPI or subdomain/path anomalies, wrapped/encoded elements, visual/screenshot elements, and behavior>",
-    "why_suspicious": "<3-4 clear sentences explaining concrete signals from sender, body, image/command content, or both, and how attackers spoof senders or hide traps behind shorteners, legitimate shells, executables, or dynamic pages>",
+    "what_was_detected": "<2-3 clear sentences detailing the source email/outer/short/QR target, DNS/domain age, body text/lures, shared/user path, APK/lure/UPI or subdomain/path anomalies, wrapped/encoded elements, visual/QR/screenshot elements, and behavior>",
+    "why_suspicious": "<3-4 clear sentences explaining concrete signals from sender, body, QR/image/command content, or both, and how attackers spoof senders or hide traps behind QR codes, shorteners, legitimate shells, executables, or dynamic pages>",
     "how_affects_user": "<2-3 clear sentences on real-world impact to device security, credentials, accounts, funds, or data>",
-    "evidence": "<Concise MX/SPF/DMARC, age, body-lures, redirects/scripts, sender/domain, shortener/shared-path/apk/cheat/upi/gibberish/wrapper/params/path/visual-cues, technical telemetry>",
+    "evidence": "<Concise MX/SPF/DMARC, age, body-lures, qr/shortener/shared-path/apk/cheat/upi/gibberish/wrapper/params/path/visual-cues, redirects/scripts, sender/domain, technical telemetry>",
     "how_to_stay_safe": [
         "<Clear, plain-English instruction for a non-technical everyday user explaining what NOT to do right now and why>",
         "<Simple, step-by-step safe alternative action they should take instead>"
