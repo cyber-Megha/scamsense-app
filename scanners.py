@@ -1,7 +1,10 @@
 import io
+import time
 import cv2
 import numpy as np
 from PIL import Image
+
+MAX_DECODE_SECONDS = 8.0
 
 
 def _pil_to_bgr(pil_img: Image.Image) -> np.ndarray:
@@ -54,11 +57,6 @@ def _rotate_image(img: np.ndarray, angle: float) -> np.ndarray:
     )
 
 
-def _sharpen_gray(gray: np.ndarray) -> np.ndarray:
-    blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=1.2)
-    return cv2.addWeighted(gray, 1.8, blurred, -0.8, 0)
-
-
 def _try_detector(detector: cv2.QRCodeDetector, img: np.ndarray) -> str | None:
     try:
         data, _, _ = detector.detectAndDecode(img)
@@ -79,88 +77,66 @@ def _try_detector(detector: cv2.QRCodeDetector, img: np.ndarray) -> str | None:
     return None
 
 
-def _build_channel_variants(bgr: np.ndarray) -> list[np.ndarray]:
-    """Extract high-contrast binary & dot-bridged variants across color/HSV channels."""
+def _timed_out(start_ts: float) -> bool:
+    return (time.monotonic() - start_ts) >= MAX_DECODE_SECONDS
+
+
+def _complex_qr_variants(bgr: np.ndarray) -> list[np.ndarray]:
+    """Generate dot-bridged, color-contrasted, and logo-knockout variants for complex QR codes."""
     h, w = bgr.shape[:2]
-    k_base = max(3, min(9, int(min(h, w) * 0.012)))
-    if k_base % 2 == 0:
-        k_base += 1
-
-    b_ch, g_ch, r_ch = cv2.split(bgr)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    _, sat, val = cv2.split(hsv)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-    sat_dark = cv2.min(gray, cv2.bitwise_not(sat))
-    sources = [gray, val, sat_dark, r_ch, g_ch, b_ch]
-
     variants: list[np.ndarray] = []
-    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_base, k_base))
-    kernel_dilate = cv2.getStructuringElement(
-        cv2.MORPH_RECT, (max(2, k_base - 1), max(2, k_base - 1))
+
+    # 1. Color/Saturation darkness map so colored dots stand out strongly on white
+    b_ch, g_ch, r_ch = cv2.split(bgr)
+    min_rgb = np.minimum(np.minimum(r_ch, g_ch), b_ch)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    _, sat, _ = cv2.split(hsv)
+
+    # Dark or saturated modules become low values (0..255 inverted later for threshold)
+    module_signal = np.minimum(min_rgb, cv2.bitwise_not(sat))
+    padded_sig = _add_border(module_signal, 70)
+
+    _, bin_otsu = cv2.threshold(padded_sig, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bin_adapt = cv2.adaptiveThreshold(
+        padded_sig, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 6
     )
 
-    for src in sources:
-        padded = _add_border(src, 70)
-        _, otsu = cv2.threshold(padded, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        adapt = cv2.adaptiveThreshold(
-            padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 7
-        )
+    k_size = max(3, min(11, int(min(h, w) * 0.015)))
+    if k_size % 2 == 0:
+        k_size += 1
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+    k_bridge = cv2.getStructuringElement(cv2.MORPH_RECT, (k_size, k_size))
 
-        closed_otsu = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, kernel_close, iterations=1)
-        closed_adapt = cv2.morphologyEx(adapt, cv2.MORPH_CLOSE, kernel_close, iterations=1)
-        eroded_dark = cv2.erode(closed_otsu, kernel_dilate, iterations=1)
+    for base_bin in (bin_otsu, bin_adapt):
+        closed = cv2.morphologyEx(base_bin, cv2.MORPH_CLOSE, k_close, iterations=1)
+        bridged = cv2.morphologyEx(closed, cv2.MORPH_CLOSE, k_bridge, iterations=1)
+        for arr in (base_bin, closed, bridged, cv2.bitwise_not(closed)):
+            variants.append(cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR))
 
-        for cand in (
-            otsu,
-            adapt,
-            closed_otsu,
-            closed_adapt,
-            eroded_dark,
-            cv2.bitwise_not(closed_otsu),
-        ):
-            variants.append(cv2.cvtColor(cand, cv2.COLOR_GRAY2BGR))
+    # 2. Center-logo knockout + dot-bridging (handles central Instagram/brand logos)
+    if h >= 50 and w >= 50:
+        for ratio in (0.18, 0.25, 0.32):
+            bh, bw = max(10, int(h * ratio)), max(10, int(w * ratio))
+            y1, x1 = (h - bh) // 2, (w - bw) // 2
+            knocked = bgr.copy()
+            knocked[y1 : y1 + bh, x1 : x1 + bw] = (255, 255, 255)
+            variants.append(_add_border(knocked, 70))
+
+            k_b, k_g, k_r = cv2.split(knocked)
+            k_min = _add_border(np.minimum(np.minimum(k_r, k_g), k_b), 70)
+            _, k_th = cv2.threshold(k_min, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            k_closed = cv2.morphologyEx(k_th, cv2.MORPH_CLOSE, k_close, iterations=1)
+            variants.append(cv2.cvtColor(k_closed, cv2.COLOR_GRAY2BGR))
 
     return variants
 
 
-def _build_logo_variants(bgr: np.ndarray) -> list[np.ndarray]:
-    """Mask central logo regions at multiple ratios to expose surrounding QR modules."""
-    h, w = bgr.shape[:2]
-    if h < 50 or w < 50:
-        return []
-
-    out: list[np.ndarray] = []
-    for ratio in (0.16, 0.22, 0.28, 0.34):
-        bh = max(10, int(h * ratio))
-        bw = max(10, int(w * ratio))
-        y1, x1 = (h - bh) // 2, (w - bw) // 2
-        y2, x2 = y1 + bh, x1 + bw
-
-        white_masked = bgr.copy()
-        white_masked[y1:y2, x1:x2] = (255, 255, 255)
-        out.append(_add_border(white_masked, 70))
-
-        blurred_masked = bgr.copy()
-        blurred_masked[y1:y2, x1:x2] = cv2.GaussianBlur(
-            blurred_masked[y1:y2, x1:x2], (17, 17), 0
-        )
-        out.append(_add_border(blurred_masked, 70))
-
-        gray = cv2.cvtColor(white_masked, cv2.COLOR_BGR2GRAY)
-        pgray = _add_border(gray, 70)
-        _, th = cv2.threshold(pgray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE, k, iterations=1)
-        out.append(cv2.cvtColor(closed, cv2.COLOR_GRAY2BGR))
-
-    return out
-
-
 def decode_qr_from_image(file_bytes: bytes) -> str | None:
-    """Decode standard, stylized, dot, or logo-embedded QR codes locally via PIL + OpenCV."""
+    """Decode normal and complex (dot, colored, logo-embedded) QR codes locally via PIL + OpenCV."""
     if not file_bytes:
         return None
+
+    start_ts = time.monotonic()
 
     try:
         pil_img = Image.open(io.BytesIO(file_bytes))
@@ -169,50 +145,39 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
         return None
 
     bgr = _pil_to_bgr(pil_img)
+    h, w = bgr.shape[:2]
+    if max(h, w) > 1400:
+        bgr = _resize_scale(bgr, 1400.0 / max(h, w))
+
     detector = cv2.QRCodeDetector()
 
-    # Pass 1: Direct, bordered, multi-scale
-    for pad in (0, 40, 80, 120):
-        base = _add_border(bgr, pad)
+    # Stage 1: Direct, bordered, multi-scale
+    for pad in (0, 40, 80):
+        bordered = _add_border(bgr, pad)
         for scale in (1.0, 1.5, 2.0, 3.0):
-            found = _try_detector(detector, _resize_scale(base, scale))
+            if _timed_out(start_ts):
+                return None
+            found = _try_detector(detector, _resize_scale(bordered, scale))
             if found:
                 return found
 
-    # Pass 2: Grayscale contrast, sharpening & morphological pass
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    gray_padded = _add_border(gray, 70)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray_padded)
-    sharp = _sharpen_gray(gray_padded)
-    for g_cand in (clahe, sharp):
-        g_bgr = cv2.cvtColor(g_cand, cv2.COLOR_GRAY2BGR)
-        for scale in (1.0, 2.0):
-            found = _try_detector(detector, _resize_scale(g_bgr, scale))
-            if found:
-                return found
-
-    # Pass 3: Multi-channel & morphological dot reconstruction
-    for var_bgr in _build_channel_variants(bgr):
-        for scale in (1.0, 2.0):
+    # Stage 2: Complex QR variants (color-isolated dots, morphological bridge, logo knockout)
+    for var_bgr in _complex_qr_variants(bgr):
+        for scale in (1.0, 1.5, 2.0):
+            if _timed_out(start_ts):
+                return None
             found = _try_detector(detector, _resize_scale(var_bgr, scale))
             if found:
                 return found
 
-    # Pass 4: Central logo neutralization
-    for logo_bgr in _build_logo_variants(bgr):
-        for scale in (1.0, 1.5, 2.5):
-            found = _try_detector(detector, _resize_scale(logo_bgr, scale))
-            if found:
-                return found
-
-    # Pass 5: Rotations for tilted QR codes
-    rot_base = _add_border(bgr, 80)
+    # Stage 3: Rotations for tilted QR codes
+    rot_base = _add_border(bgr, 70)
     for angle in (-15.0, 15.0, 90.0, 180.0, 270.0):
-        rotated = _rotate_image(rot_base, angle)
-        for scale in (1.0, 2.0):
-            found = _try_detector(detector, _resize_scale(rotated, scale))
-            if found:
-                return found
+        if _timed_out(start_ts):
+            return None
+        found = _try_detector(detector, _rotate_image(rot_base, angle))
+        if found:
+            return found
 
     return None
 
