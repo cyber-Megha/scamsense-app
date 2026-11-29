@@ -1,7 +1,6 @@
 import os
 import io
 import re
-import time
 import base64
 import requests
 import PyPDF2
@@ -81,7 +80,7 @@ def _extract_text_from_gemini_response(resp) -> str | None:
     return None
 
 
-def _prepare_resized_jpeg_bytes(file_bytes: bytes, max_side: int = 800) -> tuple[Image.Image, bytes]:
+def _prepare_resized_jpeg_bytes(file_bytes: bytes, max_side: int = 720) -> tuple[Image.Image, bytes]:
     img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
     w, h = img.size
     if max(w, h) > max_side:
@@ -143,25 +142,17 @@ def _decode_with_cv2(variants: list[Image.Image]) -> str | None:
 def _decode_via_gemini(pil_img: Image.Image) -> str | None:
     if not gemini_client:
         return None
-    for attempt in range(2):
-        try:
-            response = gemini_client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=[QR_VISION_PROMPT, pil_img],
-            )
-            raw_text = _extract_text_from_gemini_response(response)
-            print("GEMINI QR RAW:", repr(raw_text))
-            clean = _clean_decoded_payload(raw_text)
-            if clean:
-                return clean
-            return None
-        except Exception as e:
-            print("GEMINI QR ERROR:", attempt + 1, repr(e))
-            if "503" in str(e) and attempt == 0:
-                time.sleep(1.0)
-                continue
-            return None
-    return None
+    try:
+        response = gemini_client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=[QR_VISION_PROMPT, pil_img],
+        )
+        raw_text = _extract_text_from_gemini_response(response)
+        print("GEMINI QR RAW:", repr(raw_text))
+        return _clean_decoded_payload(raw_text)
+    except Exception as e:
+        print("GEMINI QR ERROR:", repr(e))
+        return None
 
 
 def _decode_via_openrouter(jpeg_bytes: bytes) -> str | None:
@@ -195,7 +186,7 @@ def _decode_via_openrouter(jpeg_bytes: bytes) -> str | None:
                         }
                     ],
                 },
-                timeout=7,
+                timeout=6,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -219,53 +210,45 @@ def _decode_via_groq(jpeg_bytes: bytes) -> str | None:
         return None
     b64_img = base64.b64encode(jpeg_bytes).decode("utf-8")
     data_url = f"data:image/jpeg;base64,{b64_img}"
-    models = [
-        "llama-3.2-90b-vision-preview",
-        "llama-3.2-11b-vision-preview",
-    ]
-    for model_name in models:
-        try:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {GROQ_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model_name,
-                    "temperature": 0,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": QR_VISION_PROMPT},
-                                {"type": "image_url", "image_url": {"url": data_url}},
-                            ],
-                        }
-                    ],
-                },
-                timeout=7,
+    try:
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "llama-3.2-11b-vision-preview",
+                "temperature": 0,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": QR_VISION_PROMPT},
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    }
+                ],
+            },
+            timeout=6,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            content = (
+                (((data.get("choices") or [{}])[0]).get("message") or {}).get("content")
             )
-            if resp.status_code == 200:
-                data = resp.json()
-                content = (
-                    (((data.get("choices") or [{}])[0]).get("message") or {}).get("content")
-                )
-                print("GROQ QR RAW:", model_name, repr(content))
-                clean = _clean_decoded_payload(content)
-                if clean:
-                    return clean
-            else:
-                print("GROQ QR STATUS:", model_name, resp.status_code)
-        except Exception as e:
-            print("GROQ QR ERROR:", model_name, repr(e))
-            continue
+            print("GROQ QR RAW:", repr(content))
+            return _clean_decoded_payload(content)
+        else:
+            print("GROQ QR STATUS:", resp.status_code)
+    except Exception as e:
+        print("GROQ QR ERROR:", repr(e))
     return None
 
 
 def _vision_qr_worker(file_bytes: bytes) -> str | None:
     try:
-        pil_img, jpeg_bytes = _prepare_resized_jpeg_bytes(file_bytes, max_side=800)
+        pil_img, jpeg_bytes = _prepare_resized_jpeg_bytes(file_bytes, max_side=720)
     except Exception:
         return None
 
@@ -277,11 +260,7 @@ def _vision_qr_worker(file_bytes: bytes) -> str | None:
     if res:
         return res
 
-    res = _decode_via_groq(jpeg_bytes)
-    if res:
-        return res
-
-    return None
+    return _decode_via_groq(jpeg_bytes)
 
 
 def decode_qr_from_image(file_bytes: bytes) -> str | None:
@@ -305,7 +284,7 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             fut = pool.submit(_vision_qr_worker, file_bytes)
-            return fut.result(timeout=20.0)
+            return fut.result(timeout=16.0)
     except FuturesTimeoutError:
         print("QR WORKER TIMEOUT")
         return None
