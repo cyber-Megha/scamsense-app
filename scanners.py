@@ -1,202 +1,215 @@
 import io
-import re
-import PyPDF2
 import cv2
 import numpy as np
-from PIL import Image, ImageOps, ImageEnhance, ImageFilter
-
-try:
-    from pyzbar.pyzbar import decode as pyzbar_decode
-except Exception:
-    pyzbar_decode = None
+from PIL import Image
 
 
-def extract_text_from_document(file_bytes: bytes, filename: str) -> str:
-    name = (filename or "").lower()
-    if name.endswith(".pdf"):
-        try:
-            pdf_reader = PyPDF2.PdfReader(io.BytesIO(file_bytes))
-            pages_text = [(page.extract_text() or "") for page in pdf_reader.pages]
-            return "\n".join(pages_text).strip()
-        except Exception as e:
-            return f"Could not parse PDF content: {e}"
-    if name.endswith(".txt"):
-        return file_bytes.decode("utf-8", errors="ignore")
-    return "Unsupported document format. Please upload PDF or TXT."
+def _pil_to_bgr(pil_img: Image.Image) -> np.ndarray:
+    """Convert PIL image (including RGBA/transparency) into clean BGR uint8 array."""
+    if pil_img.mode in ("RGBA", "LA") or ("transparency" in pil_img.info):
+        rgba = pil_img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        rgb = bg
+    else:
+        rgb = pil_img.convert("RGB")
+    return cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
 
 
-def _clean_decoded_payload(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    cleaned = str(raw).strip()
-    if not cleaned or cleaned.upper() in ("NONE", "NULL", "N/A", "NOT FOUND", "UNREADABLE"):
-        return None
-    uri_match = re.search(
-        r"(?:https?://|www\.|upi://|mailto:|tel:|sms:)[^\s<>\"']+",
-        cleaned,
-        flags=re.IGNORECASE,
+def _add_border(img: np.ndarray, pad: int) -> np.ndarray:
+    if pad <= 0:
+        return img
+    border_val = 255 if img.ndim == 2 else (255, 255, 255)
+    return cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=border_val)
+
+
+def _resize_scale(img: np.ndarray, scale: float) -> np.ndarray:
+    if scale == 1.0:
+        return img
+    interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+    return cv2.resize(img, None, fx=scale, fy=scale, interpolation=interp)
+
+
+def _rotate_image(img: np.ndarray, angle: float) -> np.ndarray:
+    if angle == 0:
+        return img
+    if angle == 90:
+        return cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+    if angle == 180:
+        return cv2.rotate(img, cv2.ROTATE_180)
+    if angle == 270:
+        return cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    h, w = img.shape[:2]
+    center = (w / 2.0, h / 2.0)
+    mat = cv2.getRotationMatrix2D(center, angle, 1.0)
+    return cv2.warpAffine(
+        img,
+        mat,
+        (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(255, 255, 255) if img.ndim == 3 else 255,
     )
-    if uri_match:
-        return uri_match.group(0).rstrip(".,;:!?)]}>\"'")
-    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-    return lines[0] if lines else None
 
 
-def classify_qr_image(pil_img: Image.Image) -> str:
-    """
-    Classifies QR image into:
-    - "PATH_A_STANDARD": clean/standard QR without heavy logo/stylization/blur
-    - "PATH_B_STYLIZED": logo-embedded, dot-patterned, blurry, colored/stylized, or distinct QR
-    """
+def _sharpen_gray(gray: np.ndarray) -> np.ndarray:
+    blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=1.2)
+    return cv2.addWeighted(gray, 1.8, blurred, -0.8, 0)
+
+
+def _logo_neutralized_variants(bgr: np.ndarray) -> list[np.ndarray]:
+    """Neutralize central logo area (e.g., Instagram logo) to help QR detection."""
+    h, w = bgr.shape[:2]
+    if h < 40 or w < 40:
+        return []
+
+    variants: list[np.ndarray] = []
+    for ratio in (0.18, 0.24, 0.30):
+        box_h = max(8, int(h * ratio))
+        box_w = max(8, int(w * ratio))
+        y1 = (h - box_h) // 2
+        y2 = y1 + box_h
+        x1 = (w - box_w) // 2
+        x2 = x1 + box_w
+
+        white_patch = bgr.copy()
+        white_patch[y1:y2, x1:x2] = (255, 255, 255)
+        variants.append(_add_border(white_patch, 60))
+
+        blurred_center = bgr.copy()
+        roi = blurred_center[y1:y2, x1:x2]
+        blurred_center[y1:y2, x1:x2] = cv2.GaussianBlur(roi, (17, 17), 0)
+        variants.append(_add_border(blurred_center, 60))
+
+    return variants
+
+
+def _dot_qr_variants(bgr: np.ndarray) -> list[np.ndarray]:
+    """Generate binary/morphological variants tailored for colored/dot-style QR codes."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    _, sat, val = cv2.split(hsv)
+
+    # Combine brightness darkness with color saturation so colored dots stand out on white
+    combined = cv2.min(gray, cv2.bitwise_not(sat))
+    combined = _add_border(combined, 60)
+
+    _, th_otsu = cv2.threshold(combined, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    th_adapt = cv2.adaptiveThreshold(
+        combined, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 21, 6
+    )
+
+    out: list[np.ndarray] = [th_otsu, th_adapt, _add_border(val, 60)]
+    for ksize in ((3, 3), (4, 4), (5, 5)):
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, ksize)
+        out.append(cv2.morphologyEx(th_otsu, cv2.MORPH_CLOSE, kernel, iterations=1))
+        out.append(cv2.morphologyEx(th_adapt, cv2.MORPH_CLOSE, kernel, iterations=1))
+
+    return out
+
+
+def _try_detector(detector: cv2.QRCodeDetector, img: np.ndarray) -> str | None:
     try:
-        gray = np.array(pil_img.convert("L"))
-        h, w = gray.shape
-        if h < 80 or w < 80:
-            return "PATH_B_STYLIZED"
-
-        # 1. Sharpness / blur check
-        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        if lap_var < 120.0:
-            return "PATH_B_STYLIZED"
-
-        # 2. Color / logo / stylized pattern check
-        rgb = np.array(pil_img.convert("RGB"))
-        max_ch = rgb.max(axis=2).astype(np.int16)
-        min_ch = rgb.min(axis=2).astype(np.int16)
-        colorful_ratio = float(np.mean((max_ch - min_ch) > 45))
-        if colorful_ratio > 0.08:
-            return "PATH_B_STYLIZED"
-
-        # 3. Center area check (logos or stylized centers often alter center contrast)
-        cy1, cy2 = int(h * 0.30), int(h * 0.70)
-        cx1, cx2 = int(w * 0.30), int(w * 0.70)
-        center_patch = gray[cy1:cy2, cx1:cx2]
-        if center_patch.size > 0 and float(center_patch.std()) < 35.0:
-            return "PATH_B_STYLIZED"
-
-        return "PATH_A_STANDARD"
+        data, _, _ = detector.detectAndDecode(img)
+        if data and data.strip():
+            return data.strip()
     except Exception:
-        return "PATH_B_STYLIZED"
+        pass
 
+    try:
+        ok, decoded_list, _, _ = detector.detectAndDecodeMulti(img)
+        if ok and decoded_list:
+            for item in decoded_list:
+                if item and item.strip():
+                    return item.strip()
+    except Exception:
+        pass
 
-def _build_path_a_variants(pil_img: Image.Image) -> list[Image.Image]:
-    base = pil_img.copy()
-    w, h = base.size
-    if max(w, h) > 1080:
-        scale = 1080 / float(max(w, h))
-        base = base.resize((max(1, int(w * scale)), max(1, int(h * scale))))
-
-    bordered = ImageOps.expand(base, border=36, fill="white")
-    gray = ImageOps.grayscale(bordered)
-    return [base, bordered, gray]
-
-
-def _build_path_b_variants(pil_img: Image.Image) -> list[Image.Image]:
-    base = pil_img.copy()
-    w, h = base.size
-    if max(w, h) > 1280:
-        scale = 1280 / float(max(w, h))
-        base = base.resize((max(1, int(w * scale)), max(1, int(h * scale))))
-
-    bordered = ImageOps.expand(base, border=48, fill="white")
-    gray = ImageOps.grayscale(bordered)
-    inverted = ImageOps.invert(gray)
-    high_contrast = ImageEnhance.Contrast(gray).enhance(2.2)
-    sharpened = high_contrast.filter(ImageFilter.SHARPEN)
-    binarized = high_contrast.point(lambda p: 255 if p > 140 else 0)
-
-    gray_arr = np.array(gray, dtype=np.uint8)
-    adaptive = cv2.adaptiveThreshold(
-        gray_arr, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 8
-    )
-    adaptive_pil = Image.fromarray(adaptive)
-
-    return [base, bordered, gray, high_contrast, sharpened, binarized, adaptive_pil, inverted]
-
-
-def _decode_with_pyzbar(variants: list[Image.Image]) -> str | None:
-    if not pyzbar_decode:
-        return None
-    for img in variants:
-        try:
-            decoded_items = pyzbar_decode(img)
-            for item in decoded_items or []:
-                raw_text = (item.data or b"").decode("utf-8", errors="ignore")
-                clean = _clean_decoded_payload(raw_text)
-                if clean:
-                    return clean
-        except Exception:
-            continue
     return None
 
 
-def _decode_with_cv2(variants: list[Image.Image], angles=(0, 90, 180, 270)) -> str | None:
+def _decode_advanced_opencv(bgr: np.ndarray) -> str | None:
     detector = cv2.QRCodeDetector()
-    for img in variants[:4]:
-        for angle in angles:
-            rotated = img.rotate(angle, expand=True) if angle else img
-            try:
-                arr = np.array(rotated.convert("RGB"))
-                data, _, _ = detector.detectAndDecode(arr)
-                clean = _clean_decoded_payload(data)
-                if clean:
-                    return clean
-            except Exception:
-                continue
-    return None
 
+    # Stage 1: Direct + border + multi-scale pass
+    for pad in (0, 30, 60, 100):
+        bordered = _add_border(bgr, pad)
+        for scale in (1.0, 1.5, 2.0, 3.0):
+            found = _try_detector(detector, _resize_scale(bordered, scale))
+            if found:
+                return found
 
-def _decode_path_a_standard(pil_img: Image.Image) -> str | None:
-    variants = _build_path_a_variants(pil_img)
-    res = _decode_with_pyzbar(variants)
-    if res:
-        print("DECODED VIA PATH A (PYZBAR)")
-        return res
-    res = _decode_with_cv2(variants, angles=(0, 90, 180, 270))
-    if res:
-        print("DECODED VIA PATH A (CV2)")
-        return res
-    return None
+    # Stage 2: Grayscale contrast, sharpening, Otsu & adaptive threshold
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray_padded = _add_border(gray, 60)
 
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray_padded)
+    sharp = _sharpen_gray(gray_padded)
+    _, otsu = cv2.threshold(gray_padded, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    adapt = cv2.adaptiveThreshold(
+        gray_padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 8
+    )
 
-def _decode_path_b_stylized(pil_img: Image.Image) -> str | None:
-    variants = _build_path_b_variants(pil_img)
-    res = _decode_with_pyzbar(variants)
-    if res:
-        print("DECODED VIA PATH B (PYZBAR)")
-        return res
-    res = _decode_with_cv2(variants, angles=(0, 90, 180, 270))
-    if res:
-        print("DECODED VIA PATH B (CV2)")
-        return res
+    k_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+    k_med = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    closed_otsu = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, k_small, iterations=1)
+    closed_adapt = cv2.morphologyEx(adapt, cv2.MORPH_CLOSE, k_med, iterations=1)
+
+    candidates_2d = [
+        clahe,
+        sharp,
+        otsu,
+        adapt,
+        closed_otsu,
+        closed_adapt,
+        cv2.bitwise_not(otsu),
+        cv2.bitwise_not(closed_otsu),
+    ]
+
+    for cand in candidates_2d:
+        cand_bgr = cv2.cvtColor(cand, cv2.COLOR_GRAY2BGR)
+        for scale in (1.0, 2.0):
+            found = _try_detector(detector, _resize_scale(cand_bgr, scale))
+            if found:
+                return found
+
+    # Stage 2.5: Logo-neutralized & colored-dot morphological variants
+    for logo_var in _logo_neutralized_variants(bgr):
+        for scale in (1.0, 1.5, 2.0):
+            found = _try_detector(detector, _resize_scale(logo_var, scale))
+            if found:
+                return found
+
+    for dot_var in _dot_qr_variants(bgr):
+        dot_bgr = cv2.cvtColor(dot_var, cv2.COLOR_GRAY2BGR)
+        for scale in (1.0, 1.5, 2.0):
+            found = _try_detector(detector, _resize_scale(dot_bgr, scale))
+            if found:
+                return found
+
+    # Stage 3: Light rotation check for tilted/skewed QR codes
+    base_rot = _add_border(bgr, 80)
+    for angle in (-15.0, 15.0, 90.0, 180.0, 270.0):
+        rotated = _rotate_image(base_rot, angle)
+        for scale in (1.0, 2.0):
+            found = _try_detector(detector, _resize_scale(rotated, scale))
+            if found:
+                return found
+
     return None
 
 
 def decode_qr_from_image(file_bytes: bytes) -> str | None:
+    """Decode QR code from raw bytes using multi-stage local OpenCV + PIL processing."""
     if not file_bytes:
         return None
 
     try:
-        base_img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+        pil_img = Image.open(io.BytesIO(file_bytes))
+        pil_img.load()
     except Exception:
         return None
 
-    route = classify_qr_image(base_img)
-    print("QR CLASSIFIER ROUTE:", route)
-
-    if route == "PATH_A_STANDARD":
-        res_a = _decode_path_a_standard(base_img)
-        if res_a:
-            return res_a
-        res_b = _decode_path_b_stylized(base_img)
-        if res_b:
-            return res_b
-    else:
-        res_b = _decode_path_b_stylized(base_img)
-        if res_b:
-            return res_b
-        res_a = _decode_path_a_standard(base_img)
-        if res_a:
-            return res_a
-
-    return None
+    bgr = _pil_to_bgr(pil_img)
+    return _decode_advanced_opencv(bgr)
