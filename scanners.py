@@ -85,22 +85,77 @@ def _prepare_resized_pil(file_bytes: bytes, max_side: int = 720) -> Image.Image:
     return img
 
 
-def _build_image_variants(file_bytes: bytes) -> list[Image.Image]:
-    pil_img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
-    max_side = 1280
-    w, h = pil_img.size
-    if max(w, h) > max_side:
-        scale = max_side / float(max(w, h))
-        pil_img = pil_img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+def classify_qr_image(pil_img: Image.Image) -> str:
+    """
+    Visual pre-check to route clean/standard QR images to Path A,
+    and logo-embedded, dot/stylized, blurry, or visually distinct QR images to Path B.
+    Returns: "PATH_A_STANDARD" or "PATH_B_STYLIZED"
+    """
+    try:
+        gray = np.array(pil_img.convert("L"))
+        h, w = gray.shape
+        if h < 80 or w < 80:
+            return "PATH_B_STYLIZED"
 
-    bordered = ImageOps.expand(pil_img, border=40, fill="white")
+        # 1. Blur / sharpness check (Laplacian variance)
+        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if lap_var < 120.0:
+            return "PATH_B_STYLIZED"
+
+        # 2. Color richness / logo / stylized pattern check
+        rgb = np.array(pil_img.convert("RGB"))
+        max_ch = rgb.max(axis=2).astype(np.int16)
+        min_ch = rgb.min(axis=2).astype(np.int16)
+        sat_mask = (max_ch - min_ch) > 45
+        colorful_ratio = float(np.mean(sat_mask))
+        if colorful_ratio > 0.08:
+            return "PATH_B_STYLIZED"
+
+        # 3. Center region contrast/variance check (logos often sit near center)
+        cy1, cy2 = int(h * 0.30), int(h * 0.70)
+        cx1, cx2 = int(w * 0.30), int(w * 0.70)
+        center_patch = gray[cy1:cy2, cx1:cx2]
+        if center_patch.size > 0 and float(center_patch.std()) < 35.0:
+            return "PATH_B_STYLIZED"
+
+        return "PATH_A_STANDARD"
+    except Exception:
+        return "PATH_B_STYLIZED"
+
+
+def _build_path_a_variants(pil_img: Image.Image) -> list[Image.Image]:
+    base = pil_img.copy()
+    w, h = base.size
+    if max(w, h) > 1080:
+        scale = 1080 / float(max(w, h))
+        base = base.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+
+    bordered = ImageOps.expand(base, border=36, fill="white")
+    gray = ImageOps.grayscale(bordered)
+    return [base, bordered, gray]
+
+
+def _build_path_b_variants(pil_img: Image.Image) -> list[Image.Image]:
+    base = pil_img.copy()
+    w, h = base.size
+    if max(w, h) > 1280:
+        scale = 1280 / float(max(w, h))
+        base = base.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+
+    bordered = ImageOps.expand(base, border=48, fill="white")
     gray = ImageOps.grayscale(bordered)
     inverted = ImageOps.invert(gray)
-    high_contrast = ImageEnhance.Contrast(gray).enhance(2.0)
+    high_contrast = ImageEnhance.Contrast(gray).enhance(2.2)
     sharpened = high_contrast.filter(ImageFilter.SHARPEN)
     binarized = high_contrast.point(lambda p: 255 if p > 140 else 0)
 
-    return [pil_img, bordered, gray, inverted, high_contrast, sharpened, binarized]
+    gray_arr = np.array(gray, dtype=np.uint8)
+    adaptive = cv2.adaptiveThreshold(
+        gray_arr, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 8
+    )
+    adaptive_pil = Image.fromarray(adaptive)
+
+    return [base, bordered, gray, high_contrast, sharpened, binarized, adaptive_pil, inverted]
 
 
 def _decode_with_pyzbar(variants: list[Image.Image]) -> str | None:
@@ -119,10 +174,10 @@ def _decode_with_pyzbar(variants: list[Image.Image]) -> str | None:
     return None
 
 
-def _decode_with_cv2(variants: list[Image.Image]) -> str | None:
+def _decode_with_cv2(variants: list[Image.Image], angles=(0, 90, 180, 270)) -> str | None:
     detector = cv2.QRCodeDetector()
     for img in variants[:4]:
-        for angle in (0, 90, 180, 270):
+        for angle in angles:
             rotated = img.rotate(angle, expand=True) if angle else img
             try:
                 arr = np.array(rotated.convert("RGB"))
@@ -156,6 +211,32 @@ def _decode_via_gemini(pil_img: Image.Image) -> str | None:
     return None
 
 
+def _decode_path_a_standard(pil_img: Image.Image) -> str | None:
+    variants = _build_path_a_variants(pil_img)
+    res = _decode_with_pyzbar(variants)
+    if res:
+        print("DECODED VIA PATH A (PYZBAR)")
+        return res
+    res = _decode_with_cv2(variants, angles=(0, 90, 180, 270))
+    if res:
+        print("DECODED VIA PATH A (CV2)")
+        return res
+    return None
+
+
+def _decode_path_b_stylized(pil_img: Image.Image) -> str | None:
+    variants = _build_path_b_variants(pil_img)
+    res = _decode_with_pyzbar(variants)
+    if res:
+        print("DECODED VIA PATH B (PYZBAR)")
+        return res
+    res = _decode_with_cv2(variants, angles=(0, 90, 180, 270))
+    if res:
+        print("DECODED VIA PATH B (CV2)")
+        return res
+    return None
+
+
 def _vision_qr_worker(file_bytes: bytes) -> str | None:
     try:
         pil_img = _prepare_resized_pil(file_bytes, max_side=720)
@@ -169,18 +250,28 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
         return None
 
     try:
-        variants = _build_image_variants(file_bytes)
+        base_img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
     except Exception:
-        variants = []
+        return None
 
-    if variants:
-        zbar_res = _decode_with_pyzbar(variants)
-        if zbar_res:
-            return zbar_res
+    route = classify_qr_image(base_img)
+    print("QR CLASSIFIER ROUTE:", route)
 
-        cv_res = _decode_with_cv2(variants)
-        if cv_res:
-            return cv_res
+    if route == "PATH_A_STANDARD":
+        res_a = _decode_path_a_standard(base_img)
+        if res_a:
+            return res_a
+        # Fallback to Path B if a standard-looking image still didn't decode
+        res_b = _decode_path_b_stylized(base_img)
+        if res_b:
+            return res_b
+    else:
+        res_b = _decode_path_b_stylized(base_img)
+        if res_b:
+            return res_b
+        res_a = _decode_path_a_standard(base_img)
+        if res_a:
+            return res_a
 
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
