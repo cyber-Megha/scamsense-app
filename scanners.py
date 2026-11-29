@@ -142,7 +142,7 @@ def _decode_with_cv2(variants: list[Image.Image]) -> str | None:
 def _decode_via_gemini(pil_img: Image.Image) -> str | None:
     if not gemini_client:
         return None
-    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
+    for model_name in ["gemini-3.8-flash"]:
         try:
             response = gemini_client.models.generate_content(
                 model=model_name,
@@ -164,7 +164,7 @@ def _decode_via_openrouter(jpeg_bytes: bytes) -> str | None:
     b64_img = base64.b64encode(jpeg_bytes).decode("utf-8")
     data_url = f"data:image/jpeg;base64,{b64_img}"
     models = [
-        "google/gemini-2.5-flash",
+        "google/gemini-3.8-flash",
         "qwen/qwen2.5-vl-72b-instruct:free",
         "meta-llama/llama-3.2-11b-vision-instruct:free",
     ]
