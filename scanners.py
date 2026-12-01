@@ -7,6 +7,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
+try:
+    from pyzbar.pyzbar import decode as pyzbar_decode  # type: ignore
+except Exception:
+    pyzbar_decode = None
+
 MAX_DECODE_SECONDS = 6.0
 
 
@@ -60,6 +65,18 @@ def _rotate_image(img: np.ndarray, angle: float) -> np.ndarray:
 
 
 def _try_detector(detector: cv2.QRCodeDetector, img: np.ndarray) -> str | None:
+    if pyzbar_decode is not None:
+        try:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+            decoded_objs = pyzbar_decode(gray)
+            for obj in decoded_objs or []:
+                raw_val = getattr(obj, "data", b"")
+                txt = raw_val.decode("utf-8", errors="ignore").strip() if isinstance(raw_val, (bytes, bytearray)) else str(raw_val).strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+
     try:
         data, _, _ = detector.detectAndDecode(img)
         if data and data.strip():
@@ -95,19 +112,21 @@ def _build_variants(bgr: np.ndarray) -> list[np.ndarray]:
     )
     variants.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
     variants.append(cv2.cvtColor(adapt, cv2.COLOR_GRAY2BGR))
+    variants.append(cv2.cvtColor(cv2.bitwise_not(otsu), cv2.COLOR_GRAY2BGR))
 
     if h >= 60 and w >= 60:
-        bh, bw = max(12, int(h * 0.24)), max(12, int(w * 0.24))
-        y1, x1 = (h - bh) // 2, (w - bw) // 2
-        knocked = bgr.copy()
-        knocked[y1 : y1 + bh, x1 : x1 + bw] = (255, 255, 255)
-        variants.append(_add_border(knocked, 50))
+        for ratio in (0.20, 0.28):
+            bh, bw = max(12, int(h * ratio)), max(12, int(w * ratio))
+            y1, x1 = (h - bh) // 2, (w - bw) // 2
+            knocked = bgr.copy()
+            knocked[y1 : y1 + bh, x1 : x1 + bw] = (255, 255, 255)
+            variants.append(_add_border(knocked, 50))
 
     return variants
 
 
 def decode_qr_from_image(file_bytes: bytes) -> str | None:
-    """Decode QR code from image bytes using PIL + OpenCV."""
+    """Decode QR code from image bytes using pyzbar + PIL + OpenCV."""
     if not file_bytes:
         return None
 
@@ -158,6 +177,17 @@ def _extract_pdf_text(file_bytes: bytes) -> str:
         from pypdf import PdfReader  # type: ignore
 
         reader = PdfReader(io.BytesIO(file_bytes))
+        pages_text = [(page.extract_text() or "").strip() for page in reader.pages[:15]]
+        joined = "\n".join(t for t in pages_text if t).strip()
+        if len(joined) >= 20:
+            return joined
+    except Exception:
+        pass
+
+    try:
+        from PyPDF2 import PdfReader as LegacyPdfReader  # type: ignore
+
+        reader = LegacyPdfReader(io.BytesIO(file_bytes))
         pages_text = [(page.extract_text() or "").strip() for page in reader.pages[:15]]
         joined = "\n".join(t for t in pages_text if t).strip()
         if len(joined) >= 20:
