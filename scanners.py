@@ -9,7 +9,7 @@ from PIL import Image
 
 try:
     from pyzbar.pyzbar import decode as pyzbar_decode  # type: ignore
-except Exception:
+except BaseException:
     pyzbar_decode = None
 
 MAX_DECODE_SECONDS = 6.0
@@ -114,7 +114,6 @@ def _build_variants(bgr: np.ndarray) -> list[np.ndarray]:
         padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 7
     )
 
-    # Connect dots slightly for dot-style QR codes
     k_dot = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     dot_closed = cv2.morphologyEx(cv2.bitwise_not(otsu), cv2.MORPH_CLOSE, k_dot, iterations=1)
     dot_bin = cv2.bitwise_not(dot_closed)
@@ -122,7 +121,6 @@ def _build_variants(bgr: np.ndarray) -> list[np.ndarray]:
     for cand in (otsu, adapt, dot_bin, cv2.bitwise_not(otsu)):
         variants.append(cv2.cvtColor(cand, cv2.COLOR_GRAY2BGR))
 
-    # Center logo knock-out variants
     if h >= 60 and w >= 60:
         for ratio in (0.22, 0.30):
             bh, bw = max(12, int(h * ratio)), max(12, int(w * ratio))
@@ -156,7 +154,6 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
 
     detector = cv2.QRCodeDetector()
 
-    # Pass 1: Direct, bordered, multi-scale
     for pad in (0, 60):
         bordered = _add_border(bgr, pad)
         for scale in (1.0, 1.8):
@@ -166,7 +163,6 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
             if found:
                 return found
 
-    # Pass 2: Threshold, dot-closing, and center-logo knock-out variants
     for var_bgr in _build_variants(bgr):
         if _timed_out(start_ts):
             return None
@@ -174,7 +170,6 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
         if found:
             return found
 
-    # Pass 3: Key rotations
     rot_base = _add_border(bgr, 60)
     for angle in (90.0, 180.0, 270.0):
         if _timed_out(start_ts):
