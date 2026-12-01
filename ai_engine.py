@@ -19,12 +19,12 @@ gemini_client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
 RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
-MAX_PIPELINE_SECONDS = 6.0
-CACHE_SCHEMA_VERSION = "v11_complete_module_ai_engine"
+MAX_PIPELINE_SECONDS = 12.0
+CACHE_SCHEMA_VERSION = "v13_full_incident_module_engine"
 
 GEMINI_MODELS = [
-    "gemini-2.0-flash-lite",
     "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
 ]
 
 HIGH_RISK_EXTENSIONS = (
@@ -89,9 +89,9 @@ def get_tier(score: int) -> str:
 
 
 def _safe_varied_score(seed_text: str, host: str = "") -> int:
-    raw = f"{host}|{seed_text}".encode("utf-8", errors="ignore")
-    val = int(hashlib.md5(raw).hexdigest()[:4], 16) % 14
-    return 6 + val
+    raw = f"{host}::{seed_text}".encode("utf-8", errors="ignore")
+    val = int(hashlib.sha256(raw).hexdigest()[:6], 16) % 20
+    return 5 + val
 
 
 def _extract_first_url(txt: str) -> str:
@@ -152,17 +152,47 @@ def _decode_b64_safe(val: str) -> str:
         return ""
 
 
+def _normalize_module_key(content_type: str) -> str:
+    ct = (content_type or "").strip().lower()
+    if "qr" in ct or "upi" in ct:
+        return "qr"
+    if "email" in ct:
+        return "email"
+    if "sms" in ct or "message" in ct or "chat" in ct:
+        return "message"
+    if "document" in ct or "pdf" in ct or "doc" in ct:
+        return "document"
+    if "image" in ct or "screenshot" in ct or "receipt" in ct:
+        return "image"
+    if "url" in ct or "link" in ct or "website" in ct:
+        return "url"
+    return "general"
+
+
 def _module_context_label(content_type: str) -> str:
-    ct = (content_type or "target").strip().lower()
+    key = _normalize_module_key(content_type)
     mapping = {
         "url": "URL Link Scanner",
-        "qr": "QR Code Payload Inspector",
+        "qr": "QR Code & UPI Payload Inspector",
         "email": "Email Header & Content Analyzer",
-        "message": "SMS/Chat Message Threat Detector",
+        "message": "SMS / Chat Message Threat Detector",
         "document": "Document & Attachment Scanner",
         "image": "Image & Visual Threat Analyzer",
     }
-    return mapping.get(ct, f"{content_type or 'Target'} Scanner")
+    return mapping.get(key, f"{(content_type or 'Target').strip()} Scanner")
+
+
+def _module_focus_guide(content_type: str) -> str:
+    key = _normalize_module_key(content_type)
+    guides = {
+        "url": "Focus on domain structure, HTTPS/protocol, path/query parameters, redirects, URL shorteners, and phishing/malware indicators.",
+        "qr": "Focus on decoded QR/UPI payload, recipient/domain trust, payment/redirect traps, and visual/logo context in the image.",
+        "email": "Focus on sender authenticity, domain spoofing/lookalikes, urgent/credential lures, embedded links, and social engineering.",
+        "message": "Focus on SMS/chat urgency, prize/KYC/OTP/UPI lures, suspicious links, and sender/impersonation tactics.",
+        "document": "Focus on document content, embedded links or lures, data-exposure risks, and social engineering cues.",
+        "image": "Focus on visible text, fake payment/login/alert screens, brand impersonation, or visual red flags.",
+    }
+    return guides.get(key, "Focus on observed threat indicators, context, user impact, and safe action steps.")
 
 
 def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[int, list[str]]:
@@ -381,9 +411,9 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
                     model=model_name,
                     contents=contents,
                 )
-                resp = fut.result(timeout=2.5)
+                resp = fut.result(timeout=6.0)
             txt = getattr(resp, "text", None)
-            if txt and len(txt.strip()) >= 40:
+            if txt and len(txt.strip()) >= 80:
                 return txt.strip()
         except FuturesTimeoutError:
             continue
@@ -405,7 +435,7 @@ def _build_strict_verdict_report(
     intel_notes: list[str],
 ) -> tuple[str, str, str, str, str, list[str]]:
     mod_name = _module_context_label(content_type)
-    cleaned_snippet = " ".join((text_data or "").split())[:130]
+    cleaned_snippet = " ".join((text_data or "").split())[:180]
     target_label = target_url or host or cleaned_snippet or content_type
 
     if target_url:
@@ -419,20 +449,21 @@ def _build_strict_verdict_report(
 
     if tier == "SAFE":
         safe_reasons = [
-            f"{mod_name} found no dangerous extensions, redirects, obfuscation, or scam lures in '{host or target_label}'.",
-            "Heuristic checks and threat signals showed no active risk indicators for this input.",
+            f"{mod_name} checked '{host or target_label}' and found no dangerous file extensions, hidden redirects, obfuscation, or scam lures.",
+            f"Protocol ({scheme}) and structural URL/content checks showed no active risk indicators.",
+            "Threat-intelligence and pattern rules did not flag this input as malicious or deceptive.",
         ]
         why_status = (
             f"[{mod_name} -> SAFE] No risky keywords, hidden/double extensions, deceptive redirects, "
-            f"encoded payloads, or threat flags were detected for '{host or target_label}'."
+            f"encoded payloads, or active threat flags were detected for '{host or target_label}'."
         )
         user_impact = (
-            f"Low immediate risk from this {content_type or 'input'} check; normal use is safe unless an "
-            f"unexpected login, payment, or file-download prompt appears."
+            f"Low immediate risk from this {content_type or 'input'} check. Normal browsing or viewing is generally "
+            f"safe, though you should still stay alert if a page unexpectedly asks for passwords, OTPs, UPI PINs, or software downloads."
         )
         recommendation = (
-            "Safe to proceed with normal caution—always verify the exact address or sender before entering "
-            "passwords, OTPs, or payment details."
+            "Safe to proceed with standard caution—confirm the exact domain or sender before entering sensitive login, "
+            "banking, or personal information."
         )
         technical_evidence = (
             f"Module: {mod_name} | Verdict: SAFE ({score}/100) | Host: {host or 'N/A'} | "
@@ -441,33 +472,33 @@ def _build_strict_verdict_report(
         return what_detected, why_status, user_impact, technical_evidence, recommendation, safe_reasons
 
     all_signals = reasons + [n for n in intel_notes if n not in reasons]
-    joined_signals = "; ".join(all_signals[:4]) if all_signals else f"{mod_name} heuristic caution"
+    joined_signals = "; ".join(all_signals[:5]) if all_signals else f"{mod_name} heuristic caution"
 
     if tier == "SUSPICIOUS":
         why_status = (
             f"[{mod_name} -> SUSPICIOUS] Detected caution indicators ({joined_signals}) that can obscure "
-            f"destinations, track clicks/referrals, or point to unverified content."
+            f"the real destination, track activity, or route users through unverified paths."
         )
         user_impact = (
-            f"Proceeding with this {content_type or 'input'} without verification may lead to an unfamiliar "
-            f"destination, misleading prompts, or sharing data with an unverified source."
+            f"Opening or acting on this {content_type or 'input'} without verification may take you to an unfamiliar "
+            f"destination, expose you to misleading prompts or ads, or send personal details to an unverified operator."
         )
         recommendation = (
-            "Hold off before sharing credentials, OTPs, or payment info—verify the source independently "
-            "and avoid unverified redirects or downloads."
+            "Pause before sharing credentials, OTPs, or payment details—verify the source independently through an "
+            "official website or app and avoid unverified redirects or downloads."
         )
     else:
         why_status = (
             f"[{mod_name} -> HIGH RISK] Detected high-severity threat indicators ({joined_signals}) "
-            f"commonly associated with phishing, scams, deception, or risky payloads."
+            f"commonly linked to phishing traps, financial scams, deceptive redirects, or risky/disguised payloads."
         )
         user_impact = (
-            f"High risk of credential or account compromise, financial or UPI loss, scam traps, or "
-            f"harmful/disguised files from this {content_type or 'input'}."
+            f"High risk of credential theft, account takeover, financial or UPI loss, scam manipulation, or installing "
+            f"unwanted/harmful files if you interact with this {content_type or 'input'}."
         )
         recommendation = (
-            "Do not open the link, pay/scan via QR, or download files from it. Block or avoid this source "
-            "and use official apps or bookmarked websites instead."
+            "Do not open the link, scan/pay via an unverified QR code, or download/run files from it. Block or discard "
+            "the source and access services directly via trusted bookmarks or official apps."
         )
 
     technical_evidence = (
@@ -475,6 +506,57 @@ def _build_strict_verdict_report(
         f"Protocol: {scheme} | Signals: {joined_signals}"
     )
     return what_detected, why_status, user_impact, technical_evidence, recommendation, all_signals[:8]
+
+
+def _build_detailed_fallback_explanation(
+    content_type: str,
+    tier: str,
+    score: int,
+    target_url: str,
+    host: str,
+    scheme: str,
+    reasons: list[str],
+    what_detected: str,
+    why_status: str,
+    user_impact: str,
+    recommendation: str,
+) -> str:
+    mod_name = _module_context_label(content_type)
+    signals_block = "\n".join(f"- {r}" for r in reasons) if reasons else "- No high-risk or suspicious anomaly flags triggered during static/heuristic inspection."
+
+    if tier == "SAFE":
+        scenario_heading = "Incident & Safety Assessment"
+        scenario_body = (
+            f"In {mod_name}, this input scored {score}/100 (SAFE) because '{host or target_url or content_type}' "
+            f"did not exhibit suspicious structural patterns, deceptive redirects, dangerous file extensions, or active scam lures. "
+            f"In real-world security monitoring, clean domains with standard structure still require basic awareness—attackers "
+            f"occasionally hijack accounts or abuse legitimate-looking channels—so verifying the exact destination before entering "
+            f"passwords, OTPs, or payment details remains good practice."
+        )
+    elif tier == "SUSPICIOUS":
+        scenario_heading = "Incident & Risk Scenario"
+        scenario_body = (
+            f"In {mod_name}, this input scored {score}/100 (SUSPICIOUS) due to caution indicators that warrant verification. "
+            f"In real-world incidents, attackers frequently rely on redirects, tracking/wrapper parameters, unverified links, or "
+            f"ambiguous phrasing to mask where a user actually lands or to test whether a target will interact with a prompt."
+        )
+    else:
+        scenario_heading = "Incident & Threat Scenario"
+        scenario_body = (
+            f"In {mod_name}, this input scored {score}/100 (HIGH RISK) because multiple high-severity indicators were observed. "
+            f"In real-world cyber incidents, similar patterns are used for credential harvesting (fake login, bank, or KYC portals), "
+            f"financial or UPI payment fraud, urgent prize/account-suspension lures, or distributing deceptive/harmful files."
+        )
+
+    return (
+        f"{mod_name} — Detailed Scan Report ({tier} | Risk Score: {score}/100)\n\n"
+        f"1. What Our Scan Found:\n{what_detected}\n\n"
+        f"2. Why It Received This Verdict:\n{why_status}\n\n"
+        f"3. Observed Scan Findings & Signals:\n{signals_block}\n\n"
+        f"4. {scenario_heading}:\n{scenario_body}\n\n"
+        f"5. Potential Impact on You:\n{user_impact}\n\n"
+        f"6. Recommended Action:\n{recommendation}"
+    )
 
 
 def _evaluate_score_and_reasons(
@@ -530,6 +612,32 @@ def _evaluate_score_and_reasons(
         score += pat_score
         reasons.extend(pat_reasons)
 
+    dom_age = heur.get("domain_age") or {}
+    if dom_age.get("checked") and dom_age.get("is_newly_registered"):
+        score += 20
+        reasons.append(f"Newly registered domain ({dom_age.get('age_days')} days old)")
+
+    ssl_info = heur.get("ssl") or {}
+    if scheme == "HTTPS" and host and ssl_info.get("tls_valid") is False:
+        score += 18
+        reasons.append("HTTPS connection failed TLS certificate validation")
+
+    wrap_info = heur.get("wrapper_cloak") or {}
+    if wrap_info.get("double_encoded_url"):
+        score += 16
+        reasons.append("Double-encoded URL structure detected")
+    if wrap_info.get("external_wrapped_hosts"):
+        score += 24
+        reasons.append(f"Wrapped/nested external target ({', '.join(wrap_info['external_wrapped_hosts'][:2])})")
+
+    oauth_info = heur.get("oauth_analysis") or {}
+    if oauth_info.get("external_redirect_params"):
+        score += 24
+        reasons.append("Redirect parameter points to an external domain")
+    if oauth_info.get("risky_oauth_scopes"):
+        score += 20
+        reasons.append(f"Sensitive OAuth scopes requested ({', '.join(oauth_info['risky_oauth_scopes'][:3])})")
+
     redirs = int(beh.get("redirect_count") or 0)
     if redirs >= 3:
         score += 16
@@ -537,6 +645,16 @@ def _evaluate_score_and_reasons(
     elif redirs >= 1 and beh.get("cross_domain_redirect"):
         score += 14
         reasons.append("Cross-domain redirect behavior observed")
+
+    if beh.get("hidden_iframes", 0) > 0:
+        score += 18
+        reasons.append(f"Hidden iframe detected ({beh.get('hidden_iframes')})")
+    if beh.get("script_obfuscation_hits"):
+        score += 16
+        reasons.append(f"Obfuscated/dynamic script patterns ({', '.join(beh['script_obfuscation_hits'][:3])})")
+    if beh.get("urgency_keywords_found"):
+        score += 14
+        reasons.append(f"Urgency/scam wording on page ({', '.join(beh['urgency_keywords_found'][:4])})")
 
     if beh.get("external_form_actions"):
         score += 24
@@ -626,23 +744,49 @@ def analyze_threat(
     )
     tier = get_tier(risk_score)
 
-    default_summary = f"{what_detected} {why_status}"
-    ai_summary = default_summary
+    parsed = urllib.parse.urlparse(_extract_first_url(text_data or ""))
+    host = (parsed.hostname or "").lower().strip()
+    scheme = (parsed.scheme or "https").upper()
 
-    if (time.monotonic() - start_ts) < (MAX_PIPELINE_SECONDS - 1.5):
+    detailed_explanation = _build_detailed_fallback_explanation(
+        content_type=content_type,
+        tier=tier,
+        score=risk_score,
+        target_url=_extract_first_url(text_data or ""),
+        host=host,
+        scheme=scheme,
+        reasons=reasons,
+        what_detected=what_detected,
+        why_status=why_status,
+        user_impact=user_impact,
+        recommendation=recommendation,
+    )
+
+    if (time.monotonic() - start_ts) < (MAX_PIPELINE_SECONDS - 2.0):
         mod_name = _module_context_label(content_type)
-        summary_prompt = (
-            f"You are ScamSense ({mod_name}). Write 2 concise sentences explaining this {tier} result "
-            f"strictly for a {tier} verdict without contradicting it.\n"
-            f"Module: {mod_name}\n"
-            f"Detected: {what_detected}\n"
-            f"Score: {risk_score}/100\n"
-            f"Reason: {why_status}\n"
-            f"Impact: {user_impact}"
+        focus_guide = _module_focus_guide(content_type)
+        signals_text = "; ".join(reasons) if reasons else "No high-risk anomalies detected"
+
+        detail_prompt = (
+            f"You are ScamSense AI, a cybersecurity analyst explaining scan results in clear, everyday, "
+            f"easy-to-understand language for {mod_name}.\n"
+            f"Module: {mod_name} (content_type='{content_type}')\n"
+            f"Module Focus: {focus_guide}\n"
+            f"Verdict: {tier} | Risk Score: {risk_score}/100\n"
+            f"Submitted Input: {(text_data or '')[:500]}\n"
+            f"Scanner Findings: {signals_text}\n"
+            f"Base Assessment: {what_detected} {why_status}\n\n"
+            f"Write a thorough, well-structured, incident-based explanation (around 180-280 words) that strictly "
+            f"matches the {tier} verdict without contradicting it. Use clear plain-text headings:\n"
+            f"1. What Our Scan Found\n"
+            f"2. Incident & Threat Context\n"
+            f"3. How It Affects You & What to Do Next"
         )
-        ai_out = _call_gemini_safe(summary_prompt, image_bytes=image_bytes)
-        if ai_out and len(ai_out.strip()) >= 40:
-            ai_summary = ai_out.strip()
+        ai_out = _call_gemini_safe(detail_prompt, image_bytes=image_bytes)
+        if ai_out and len(ai_out.strip()) >= 120:
+            detailed_explanation = ai_out.strip()
+
+    short_summary = f"[{_module_context_label(content_type)}] {tier} ({risk_score}/100): {why_status}"
 
     result = {
         "content_type": content_type,
@@ -654,14 +798,15 @@ def analyze_threat(
         "user_impact": user_impact,
         "technical_evidence": technical_evidence,
         "recommendation": recommendation,
-        "why_suspicious": why_status if tier == "SUSPICIOUS" else "",
-        "why_high_risk": why_status if tier == "HIGH RISK" else "",
-        "why_safe": why_status if tier == "SAFE" else "",
+        "why_suspicious": detailed_explanation if tier == "SUSPICIOUS" else "",
+        "why_high_risk": detailed_explanation if tier == "HIGH RISK" else "",
+        "why_safe": detailed_explanation if tier == "SAFE" else "",
         "how_it_affects_user": user_impact,
         "recommended_action": recommendation,
-        "explanation": default_summary,
+        "explanation": detailed_explanation,
+        "detailed_explanation": detailed_explanation,
         "reasons": reasons,
-        "summary": ai_summary,
+        "summary": short_summary,
     }
 
     RESULT_CACHE[cache_key] = (time.monotonic(), dict(result))
