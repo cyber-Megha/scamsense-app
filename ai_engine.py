@@ -449,7 +449,102 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
     return None
 
 
-def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) -> tuple[int, list[str], str, str]:
+def _build_detailed_explanations(
+    content_type: str,
+    tier: str,
+    score: int,
+    target_url: str,
+    host: str,
+    scheme: str,
+    reasons: list[str],
+    text_data: str,
+) -> tuple[str, str, str, str, str]:
+    """Return detailed, logical, and relatable text for each UI explanation box."""
+    target_display = target_url or host or (text_data or "").strip()[:100] or content_type
+
+    if target_url:
+        what_detected = (
+            f"Scanned {content_type}: {target_display} — resolving to host '{host or 'unknown'}' over {scheme}."
+        )
+    elif host:
+        what_detected = f"Scanned {content_type} targeting domain '{host}' ({scheme})."
+    else:
+        snippet = " ".join((text_data or "").split())[:110]
+        what_detected = f"Scanned {content_type}: {snippet or 'Uploaded file/image payload'}."
+
+    if tier == "SAFE":
+        if host and _is_trusted_domain(host):
+            why_status = (
+                f"'{host}' is a well-established domain accessed over {scheme}, with no malware feed hits, "
+                f"no deceptive redirects or encoded/hidden links, and no suspicious URL structure."
+            )
+            user_impact = (
+                f"When visiting the genuine '{host}' domain, there is minimal risk of credential harvesting, "
+                f"malware drops, or deceptive redirects—though you should still ensure the URL in your browser "
+                f"matches '{host}' and not a lookalike address."
+            )
+            recommendation = (
+                f"Safe to continue normally, while keeping everyday browser habits—verify the exact domain "
+                f"('{host}') before signing in or sharing sensitive details."
+            )
+        else:
+            why_status = (
+                f"No threat-feed detections, phishing lures, hidden redirects, or abnormal URL/payload "
+                f"patterns were found during structural and behavioral inspection ({'; '.join(reasons[:2])})."
+            )
+            user_impact = (
+                "No immediate phishing, malware, or scam indicators were triggered, so typical browsing carries "
+                "low risk—however, if you did not expect this link or message, remain cautious of any unexpected "
+                "login prompts, downloads, or payment requests."
+            )
+            recommendation = (
+                "Safe to proceed with standard security awareness; avoid entering sensitive credentials or "
+                "downloading unexpected files unless you trust the sender."
+            )
+    elif tier == "SUSPICIOUS":
+        joined_reasons = "; ".join(reasons[:3])
+        why_status = (
+            f"The scan flagged caution signals ({joined_reasons}). Even if it does not look overtly malicious "
+            f"at first glance, these traits are frequently used to mask destinations, track users, or stage "
+            f"deceptive landing pages."
+        )
+        user_impact = (
+            "If you open or interact with this without verifying, you could be redirected to an unfamiliar "
+            "site, shown misleading promotions/forms, or tricked into sharing account or personal details on a "
+            "lookalike or unverified page."
+        )
+        recommendation = (
+            "Pause before clicking, logging in, or sharing information—verify the official website or sender "
+            "through a trusted channel first, and never enter passwords, OTPs, or card/UPI details here."
+        )
+    else:
+        joined_reasons = "; ".join(reasons[:4])
+        why_status = (
+            f"Multiple high-risk threat indicators matched ({joined_reasons}). Attackers commonly combine "
+            f"disposable/free hosts, deceptive paths/brands, hidden redirects/payloads, or scam/malware lures "
+            f"to deceive users."
+        )
+        user_impact = (
+            "Proceeding carries a serious risk of phishing/account takeover, financial or UPI fraud, deceptive "
+            "scams, or downloading trojanized/malicious files onto your phone or computer."
+        )
+        recommendation = (
+            "Do not open the link, scan/pay via QR, or download any file from it. Block/report the source "
+            "and access any legitimate service directly via its official app or bookmarked address."
+        )
+
+    signal_summary = "; ".join(reasons[:3]) if reasons else "Clean baseline check"
+    technical_evidence = (
+        f"Score: {score}/100 ({tier}) | Host: {host or 'N/A'} | Protocol: {scheme} | "
+        f"Key Signals: {signal_summary}"
+    )
+
+    return what_detected, why_status, user_impact, technical_evidence, recommendation
+
+
+def _evaluate_score_and_reasons(
+    content_type: str, text_data: str, intel: dict
+) -> tuple[int, list[str], str, str, str, str, str]:
     data = intel or {}
     report = data if ("behaviour" in data or "heuristics" in data or "google_safe_browsing" in data) else next(
         iter(data.get("embedded_urls_intel") or []), {}
@@ -508,12 +603,14 @@ def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) 
         and trick_score == 0
         and pat_score == 0
     ):
-        what_detected = f"{content_type}: {target_url or host} (Protocol: {scheme})"
-        evidence = f"Risk Index: 12/100 | Domain: {host} | Scheme: {scheme} | Threat Feeds: Clean (GSB/VT/URLhaus) | Redirect/Payload Tricks: None"
-        return 12, [
-            f"Verified well-known domain '{host}' over {scheme} with no malicious feed hits",
-            "No open redirects, encoded payloads, lookalike domains, or suspicious extensions detected",
-        ], what_detected, evidence
+        clean_reasons = [
+            f"Recognized legitimate domain '{host}' with clean threat intelligence",
+            "No hidden redirects, encoded payloads, brand spoofing, or risky extensions detected",
+        ]
+        what_d, why_s, impact_s, ev_s, rec_s = _build_detailed_explanations(
+            content_type, "SAFE", 12, target_url, host, scheme, clean_reasons, text_data
+        )
+        return 12, clean_reasons, what_d, why_s, impact_s, ev_s, rec_s
 
     if dom_age.get("checked") and dom_age.get("is_newly_registered"):
         age_d = dom_age.get("age_days")
@@ -563,16 +660,14 @@ def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) 
 
     if not reasons:
         score = 15
-        reasons.append("No phishing lures, malware extensions, hidden redirects, or risky domain signals found")
+        reasons.append("No malicious indicators, hidden payloads, or abnormal URL patterns detected")
 
     clamped = max(0, min(100, int(score)))
-    target_label = target_url or host or (text_data or "").strip()[:90] or content_type
-    what_detected = f"{content_type}: {target_label}"
-    evidence = (
-        f"Risk Index: {clamped}/100 | Host: {host or 'N/A'} | Scheme: {scheme} | "
-        f"Signals Matched: {len(reasons)} ({'; '.join(reasons[:2]) if reasons else 'Clean'})"
+    tier = get_tier(clamped)
+    what_d, why_s, impact_s, ev_s, rec_s = _build_detailed_explanations(
+        content_type, tier, clamped, target_url, host, scheme, reasons, text_data
     )
-    return clamped, reasons[:8], what_detected, evidence
+    return clamped, reasons[:8], what_d, why_s, impact_s, ev_s, rec_s
 
 
 def _prune_cache() -> None:
@@ -603,58 +698,23 @@ def analyze_threat(
     if cached and (time.monotonic() - cached[0]) <= CACHE_TTL_SECONDS:
         return dict(cached[1])
 
-    risk_score, reasons, what_detected, technical_evidence = _evaluate_score_and_reasons(
-        content_type, text_data or "", extra_intel or {}
+    risk_score, reasons, what_detected, why_status, user_impact, technical_evidence, recommendation = (
+        _evaluate_score_and_reasons(content_type, text_data or "", extra_intel or {})
     )
     tier = get_tier(risk_score)
 
-    why_status = "; ".join(reasons[:4])
-
-    if tier == "SAFE":
-        user_impact = (
-            "Low risk to your browser, personal data, or account when accessed through the official domain. "
-            "Still watch out for spoofed lookalike links or unexpected prompts."
-        )
-        recommendation = (
-            "Safe to proceed using official channels, while maintaining standard browsing caution."
-        )
-        default_summary = (
-            f"{what_detected} passed domain, structural, and threat checks with a low risk score of {risk_score}/100."
-        )
-    elif tier == "SUSPICIOUS":
-        user_impact = (
-            "Interacting with this content could lead to misleading redirects, credential harvesting, "
-            "unwanted tracking, or deceptive offers if the destination is untrusted."
-        )
-        recommendation = (
-            "Do not enter passwords, OTPs, or payment details right away; verify the source independently first."
-        )
-        default_summary = (
-            f"{what_detected} triggered suspicious indicators ({why_status}) with a {risk_score}/100 risk score."
-        )
-    else:
-        user_impact = (
-            "High likelihood of phishing, credential theft, financial/UPI scam, or malicious file/payload "
-            "delivery that can compromise accounts, funds, or device security."
-        )
-        recommendation = (
-            "Block or avoid opening this link/payload immediately; do not download files, share credentials, or pay."
-        )
-        default_summary = (
-            f"High-risk threat signals detected for {what_detected} ({why_status}) at {risk_score}/100."
-        )
-
+    default_summary = f"{what_detected} {why_status}"
     ai_summary = default_summary
     if (time.monotonic() - start_ts) < (MAX_PIPELINE_SECONDS - 1.5):
         summary_prompt = (
-            f"Write a concise 2-sentence security explanation for {content_type}.\n"
+            f"Write a clear, logical, relatable 2-sentence security summary for {content_type}.\n"
             f"Detected: {what_detected}\n"
             f"Verdict: {tier} ({risk_score}/100)\n"
-            f"Reasons: {why_status}\n"
+            f"Why: {why_status}\n"
             f"User Impact: {user_impact}"
         )
         ai_out = _call_gemini_safe(summary_prompt, image_bytes=image_bytes)
-        if ai_out and len(ai_out.strip()) >= 25:
+        if ai_out and len(ai_out.strip()) >= 30:
             ai_summary = ai_out.strip()
 
     result = {
