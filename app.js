@@ -125,7 +125,7 @@ function typeGreenText(element, fullText) {
         } else {
             clearInterval(typingTimer);
         }
-    }, 55);
+    }, 45);
 }
 
 function showResult(res) {
@@ -194,20 +194,56 @@ function showResult(res) {
             }
         }
 
-        // Populate 4 Module-Specific Forensic Sections
-        document.getElementById("fDetected").textContent = d.what_was_detected || "Target payload analyzed.";
-        document.getElementById("fWhy").textContent = d.why_suspicious || "Evaluated domain structure and threat intelligence.";
-        document.getElementById("fImpact").textContent = d.how_affects_user || "Standard security precautions apply.";
-        document.getElementById("fEvidence").textContent = d.evidence || `Risk Index: ${score}/100`;
+        const detectedText =
+            d.what_was_detected ||
+            d.what_detected ||
+            `Scanned ${d.content_type || "target"} for security evaluation.`;
 
-        const actionsList = (d.how_to_stay_safe || []).join(" ");
+        const whyText =
+            d.why_suspicious ||
+            d.why_status ||
+            d.why_safe ||
+            d.summary ||
+            (Array.isArray(d.reasons) && d.reasons.length ? d.reasons.join("; ") : "") ||
+            (tierLabel === "SAFE"
+                ? "Verified clean structure and reputation with no threat indicators found."
+                : "Risk indicators were detected during inspection of this input.");
+
+        const impactText =
+            d.how_affects_user ||
+            d.user_impact ||
+            d.how_it_affects_user ||
+            (tierLabel === "SAFE"
+                ? "Low risk for normal browsing or usage when accessing the genuine source."
+                : "Potential risk to credentials, funds, or device security if opened or acted upon without verification.");
+
+        const evidenceText =
+            d.evidence ||
+            d.technical_evidence ||
+            (Array.isArray(d.reasons) && d.reasons.length
+                ? `Risk Index: ${score}/100 (${tierLabel}) | ${d.reasons.join(" | ")}`
+                : `Risk Index: ${score}/100 (${tierLabel})`);
+
+        const actionsList = Array.isArray(d.how_to_stay_safe) && d.how_to_stay_safe.length
+            ? d.how_to_stay_safe.join(" ")
+            : (d.recommendation || d.recommended_action || (
+                tierLabel === "SAFE"
+                    ? "Safe to proceed normally; always double-check the exact address before signing in."
+                    : "Avoid opening links, entering credentials or OTPs, or downloading files until verified through official channels."
+            ));
+
+        // Populate 4 Module-Specific Forensic Sections
+        document.getElementById("fDetected").textContent = detectedText;
+        document.getElementById("fWhy").textContent = whyText;
+        document.getElementById("fImpact").textContent = impactText;
+        document.getElementById("fEvidence").textContent = evidenceText;
 
         // Step C: After 2 seconds blink, dock verdict to top & reveal 4-point forensic breakdown
         setTimeout(() => {
             heroBox.classList.remove("blink-2s");
             heroBox.classList.add("docked-top");
             document.getElementById("verdictDetailsPanel").classList.remove("hidden");
-            typeGreenText(document.getElementById("liveActionText"), actionsList || "Maintain standard cybersecurity precautions.");
+            typeGreenText(document.getElementById("liveActionText"), actionsList);
         }, 2000);
     }, 1000);
 }
