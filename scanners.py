@@ -65,33 +65,35 @@ def _rotate_image(img: np.ndarray, angle: float) -> np.ndarray:
 
 
 def _try_detector(detector: cv2.QRCodeDetector, img: np.ndarray) -> str | None:
+    try:
+        data, points, _ = detector.detectAndDecode(img)
+        if data and data.strip():
+            return data.strip()
+        if points is not None and len(points) > 0:
+            try:
+                straight = detector.decode(img, points)
+                if straight and straight.strip():
+                    return straight.strip()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     if pyzbar_decode is not None:
         try:
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
             decoded_objs = pyzbar_decode(gray)
             for obj in decoded_objs or []:
                 raw_val = getattr(obj, "data", b"")
-                txt = raw_val.decode("utf-8", errors="ignore").strip() if isinstance(raw_val, (bytes, bytearray)) else str(raw_val).strip()
+                txt = (
+                    raw_val.decode("utf-8", errors="ignore").strip()
+                    if isinstance(raw_val, (bytes, bytearray))
+                    else str(raw_val).strip()
+                )
                 if txt:
                     return txt
         except Exception:
             pass
-
-    try:
-        data, _, _ = detector.detectAndDecode(img)
-        if data and data.strip():
-            return data.strip()
-    except Exception:
-        pass
-
-    try:
-        ok, decoded_list, _, _ = detector.detectAndDecodeMulti(img)
-        if ok and decoded_list:
-            for item in decoded_list:
-                if item and item.strip():
-                    return item.strip()
-    except Exception:
-        pass
 
     return None
 
@@ -105,28 +107,37 @@ def _build_variants(bgr: np.ndarray) -> list[np.ndarray]:
     variants: list[np.ndarray] = []
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    padded = _add_border(gray, 50)
+    padded = _add_border(gray, 60)
+
     _, otsu = cv2.threshold(padded, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     adapt = cv2.adaptiveThreshold(
-        padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 6
+        padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 7
     )
-    variants.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
-    variants.append(cv2.cvtColor(adapt, cv2.COLOR_GRAY2BGR))
-    variants.append(cv2.cvtColor(cv2.bitwise_not(otsu), cv2.COLOR_GRAY2BGR))
 
+    # Connect dots slightly for dot-style QR codes
+    k_dot = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    dot_closed = cv2.morphologyEx(cv2.bitwise_not(otsu), cv2.MORPH_CLOSE, k_dot, iterations=1)
+    dot_bin = cv2.bitwise_not(dot_closed)
+
+    for cand in (otsu, adapt, dot_bin, cv2.bitwise_not(otsu)):
+        variants.append(cv2.cvtColor(cand, cv2.COLOR_GRAY2BGR))
+
+    # Center logo knock-out variants
     if h >= 60 and w >= 60:
-        for ratio in (0.20, 0.28):
+        for ratio in (0.22, 0.30):
             bh, bw = max(12, int(h * ratio)), max(12, int(w * ratio))
             y1, x1 = (h - bh) // 2, (w - bw) // 2
             knocked = bgr.copy()
             knocked[y1 : y1 + bh, x1 : x1 + bw] = (255, 255, 255)
-            variants.append(_add_border(knocked, 50))
+            k_gray = _add_border(cv2.cvtColor(knocked, cv2.COLOR_BGR2GRAY), 60)
+            _, k_otsu = cv2.threshold(k_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            variants.append(cv2.cvtColor(k_otsu, cv2.COLOR_GRAY2BGR))
 
     return variants
 
 
 def decode_qr_from_image(file_bytes: bytes) -> str | None:
-    """Decode QR code from image bytes using pyzbar + PIL + OpenCV."""
+    """Decode QR code from image bytes using OpenCV + optional pyzbar."""
     if not file_bytes:
         return None
 
@@ -140,12 +151,13 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
 
     bgr = _pil_to_bgr(pil_img)
     h, w = bgr.shape[:2]
-    if max(h, w) > 1100:
-        bgr = _resize_scale(bgr, 1100.0 / max(h, w))
+    if max(h, w) > 1000:
+        bgr = _resize_scale(bgr, 1000.0 / max(h, w))
 
     detector = cv2.QRCodeDetector()
 
-    for pad in (0, 48):
+    # Pass 1: Direct, bordered, multi-scale
+    for pad in (0, 60):
         bordered = _add_border(bgr, pad)
         for scale in (1.0, 1.8):
             if _timed_out(start_ts):
@@ -154,6 +166,7 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
             if found:
                 return found
 
+    # Pass 2: Threshold, dot-closing, and center-logo knock-out variants
     for var_bgr in _build_variants(bgr):
         if _timed_out(start_ts):
             return None
@@ -161,7 +174,8 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
         if found:
             return found
 
-    rot_base = _add_border(bgr, 50)
+    # Pass 3: Key rotations
+    rot_base = _add_border(bgr, 60)
     for angle in (90.0, 180.0, 270.0):
         if _timed_out(start_ts):
             return None
