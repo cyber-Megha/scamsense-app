@@ -85,6 +85,17 @@ document.querySelectorAll(".float-card").forEach(card => {
 // 4. 3-Tier Forensic Verdict Controller
 let typingTimer = null;
 
+function cleanReadableText(raw) {
+    if (!raw) return "";
+    return String(raw)
+        .replace(/^#{1,6}\s*/gm, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/\*([^*]+)\*/g, "$1")
+        .replace(/^\s*[-*]\s+/gm, "• ")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+}
+
 function closePopup() {
     const overlay = document.getElementById("scanPopupOverlay");
     if (overlay) overlay.classList.add("hidden");
@@ -116,7 +127,7 @@ function setScanning(moduleName) {
 function typeGreenText(element, fullText) {
     if (!element) return;
     element.textContent = "";
-    const words = fullText.replace(/\s+/g, " ").trim().split(" ");
+    const words = cleanReadableText(fullText).replace(/\s+/g, " ").trim().split(" ");
     let idx = 0;
     typingTimer = setInterval(() => {
         if (idx < words.length) {
@@ -125,7 +136,7 @@ function typeGreenText(element, fullText) {
         } else {
             clearInterval(typingTimer);
         }
-    }, 45);
+    }, 30);
 }
 
 function showResult(res) {
@@ -156,7 +167,6 @@ function showResult(res) {
         bannerColor = "#fbbf24";
     }
 
-    // Step A: Unlock the shield padlock
     const shackle = document.getElementById("lockShacklePath");
     if (shackle) shackle.classList.add("unlocked");
 
@@ -171,7 +181,6 @@ function showResult(res) {
         unlockBanner.style.textShadow = `0 0 25px ${bannerColor}`;
     }
 
-    // Step B: Transition to 2-second blinking verdict shape
     setTimeout(() => {
         document.getElementById("shieldSpinnerStage").classList.add("hidden");
         document.getElementById("verdictRevealStage").classList.remove("hidden");
@@ -194,52 +203,71 @@ function showResult(res) {
             }
         }
 
-        const detectedText =
+        const detectedText = cleanReadableText(
             d.what_was_detected ||
             d.what_detected ||
-            `Scanned ${d.content_type || "target"} for security assessment.`;
+            `Scanned ${d.content_type || "target"} input using ScamSense module forensics.`
+        );
 
-        const whyText =
+        const whyText = cleanReadableText(
+            d.detailed_explanation ||
+            d.explanation ||
             d.why_suspicious ||
-            d.why_status ||
+            d.why_high_risk ||
             d.why_safe ||
+            d.why_status ||
             d.summary ||
             (tierLabel === "SAFE"
                 ? "Verified clean domain/input structure and threat intelligence with no malicious hits."
                 : tierLabel === "SUSPICIOUS"
                     ? "Caution signals were found that may obscure destinations or host unverified content."
-                    : "High-risk threat indicators were found pointing to phishing, scams, or risky payloads.");
+                    : "High-risk threat indicators were found pointing to phishing, scams, or risky payloads.")
+        );
 
-        const impactText =
+        const impactText = cleanReadableText(
             d.how_affects_user ||
             d.user_impact ||
+            d.how_it_affects_user ||
             (tierLabel === "SAFE"
                 ? "Low immediate risk for normal use on the genuine source."
                 : tierLabel === "SUSPICIOUS"
                     ? "Potential risk of misleading redirects, unverified prompts, or data exposure if opened blindly."
-                    : "High risk of credential/account compromise, financial/UPI fraud, or harmful file downloads.");
+                    : "High risk of credential/account compromise, financial/UPI fraud, or harmful file downloads.")
+        );
 
-        const evidenceText =
+        const signalsJoined = Array.isArray(d.reasons) && d.reasons.length
+            ? d.reasons.join(" • ")
+            : "No high-risk anomaly flags triggered";
+
+        const evidenceText = cleanReadableText(
             d.evidence ||
             d.technical_evidence ||
-            (Array.isArray(d.reasons) && d.reasons.length
-                ? `Score: ${score}/100 (${tierLabel}) | ${d.reasons.join(" | ")}`
-                : `Score: ${score}/100 (${tierLabel})`);
+            `Module: ${(d.content_type || "SCAN").toUpperCase()} | Score: ${score}/100 (${tierLabel}) | Findings: ${signalsJoined}`
+        );
 
-        const actionsList = Array.isArray(d.how_to_stay_safe) && d.how_to_stay_safe.length
-            ? d.how_to_stay_safe.join(" ")
-            : (d.recommendation ||
-                (tierLabel === "SAFE"
-                    ? "Safe to proceed normally; always confirm the exact domain name before signing in."
-                    : "Do not enter passwords, OTPs, or payment info, and avoid unverified downloads or links."));
+        const actionsList = cleanReadableText(
+            Array.isArray(d.how_to_stay_safe) && d.how_to_stay_safe.length
+                ? d.how_to_stay_safe.join(" ")
+                : (d.recommendation ||
+                    d.recommended_action ||
+                    (tierLabel === "SAFE"
+                        ? "Safe to proceed normally; always confirm the exact domain name before signing in."
+                        : "Do not enter passwords, OTPs, or payment info, and avoid unverified downloads or links."))
+        );
 
-        // Populate 4 Module-Specific Forensic Sections
-        document.getElementById("fDetected").textContent = detectedText;
-        document.getElementById("fWhy").textContent = whyText;
-        document.getElementById("fImpact").textContent = impactText;
-        document.getElementById("fEvidence").textContent = evidenceText;
+        const fDetectedEl = document.getElementById("fDetected");
+        const fWhyEl = document.getElementById("fWhy");
+        const fImpactEl = document.getElementById("fImpact");
+        const fEvidenceEl = document.getElementById("fEvidence");
 
-        // Step C: After 2 seconds blink, dock verdict to top & reveal 4-point forensic breakdown
+        if (fDetectedEl) fDetectedEl.textContent = detectedText;
+        if (fWhyEl) {
+            fWhyEl.style.whiteSpace = "pre-line";
+            fWhyEl.textContent = whyText;
+        }
+        if (fImpactEl) fImpactEl.textContent = impactText;
+        if (fEvidenceEl) fEvidenceEl.textContent = evidenceText;
+
         setTimeout(() => {
             heroBox.classList.remove("blink-2s");
             heroBox.classList.add("docked-top");
@@ -297,10 +325,12 @@ function scanQR() {
 
 function scanEmail() {
     const s = document.getElementById("emailSender").value.trim();
+    const sub = (document.getElementById("emailSubject")?.value || "").trim();
     const b = document.getElementById("emailBody").value.trim();
-    if (!b) return alert("Paste email content!");
+    if (!b && !s) return alert("Enter sender or paste email content!");
     const fd = new FormData();
     fd.append("sender", s);
+    fd.append("subject", sub);
     fd.append("body", b);
     sendReq("/email", fd, "EMAIL");
 }
