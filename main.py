@@ -17,7 +17,7 @@ app.add_middleware(
 )
 
 
-def _safe_url_intel(url: str, timeout_sec: float = 8.0):
+def _safe_url_intel(url: str, timeout_sec: float = 6.5):
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             fut = pool.submit(analyze_url_deep, url)
@@ -38,7 +38,7 @@ def extract_and_scan_embedded_urls(text: str):
             if not clean_u or clean_u in seen:
                 continue
             seen.add(clean_u)
-            rep = _safe_url_intel(clean_u, timeout_sec=6.0)
+            rep = _safe_url_intel(clean_u, timeout_sec=5.5)
             if rep:
                 intel_reports.append(rep)
             if len(intel_reports) >= 2:
@@ -54,7 +54,7 @@ async def scan_url(url: str = Form(...)):
         clean_url = (url or "").strip()
         if not clean_url:
             return {"status": "error", "message": "Please provide a valid URL."}
-        deep_intel = _safe_url_intel(clean_url, timeout_sec=8.0)
+        deep_intel = _safe_url_intel(clean_url, timeout_sec=6.5)
         result = analyze_threat(
             content_type="Website URL",
             text_data=clean_url,
@@ -88,7 +88,7 @@ async def scan_qr(file: UploadFile = File(...)):
             attach_img = True
         elif re.search(r"(https?://|www\.|\.[a-z]{2,})", low_p) and " " not in payload_str:
             c_type = "QR Code URL Payload"
-            url_intel = _safe_url_intel(payload_str, timeout_sec=8.0)
+            url_intel = _safe_url_intel(payload_str, timeout_sec=6.0)
             focus_note = (
                 "FORENSIC CHECK: Inspect decoded URL reputation, domain age, TLS, redirects, "
                 "shorteners/wrappers/parameters, and whether any logo or visual disguise in the QR image "
