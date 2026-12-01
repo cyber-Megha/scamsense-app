@@ -136,7 +136,7 @@ function showResult(res) {
     }
 
     const d = res.data || {};
-    const score = Number(d.risk_score || 0);
+    const score = Number(d.risk_score ?? 0);
 
     // 3-Tier Classification Logic: 0-30 SAFE, 31-60 SUSPICIOUS, 61-100 HIGH RISK
     let tierLabel = "SAFE";
@@ -197,40 +197,41 @@ function showResult(res) {
         const detectedText =
             d.what_was_detected ||
             d.what_detected ||
-            `Scanned ${d.content_type || "target"} for security evaluation.`;
+            `Scanned ${d.content_type || "target"} for security assessment.`;
 
         const whyText =
             d.why_suspicious ||
             d.why_status ||
             d.why_safe ||
             d.summary ||
-            (Array.isArray(d.reasons) && d.reasons.length ? d.reasons.join("; ") : "") ||
             (tierLabel === "SAFE"
-                ? "Verified clean structure and reputation with no threat indicators found."
-                : "Risk indicators were detected during inspection of this input.");
+                ? "Verified clean domain/input structure and threat intelligence with no malicious hits."
+                : tierLabel === "SUSPICIOUS"
+                    ? "Caution signals were found that may obscure destinations or host unverified content."
+                    : "High-risk threat indicators were found pointing to phishing, scams, or risky payloads.");
 
         const impactText =
             d.how_affects_user ||
             d.user_impact ||
-            d.how_it_affects_user ||
             (tierLabel === "SAFE"
-                ? "Low risk for normal browsing or usage when accessing the genuine source."
-                : "Potential risk to credentials, funds, or device security if opened or acted upon without verification.");
+                ? "Low immediate risk for normal use on the genuine source."
+                : tierLabel === "SUSPICIOUS"
+                    ? "Potential risk of misleading redirects, unverified prompts, or data exposure if opened blindly."
+                    : "High risk of credential/account compromise, financial/UPI fraud, or harmful file downloads.");
 
         const evidenceText =
             d.evidence ||
             d.technical_evidence ||
             (Array.isArray(d.reasons) && d.reasons.length
-                ? `Risk Index: ${score}/100 (${tierLabel}) | ${d.reasons.join(" | ")}`
-                : `Risk Index: ${score}/100 (${tierLabel})`);
+                ? `Score: ${score}/100 (${tierLabel}) | ${d.reasons.join(" | ")}`
+                : `Score: ${score}/100 (${tierLabel})`);
 
         const actionsList = Array.isArray(d.how_to_stay_safe) && d.how_to_stay_safe.length
             ? d.how_to_stay_safe.join(" ")
-            : (d.recommendation || d.recommended_action || (
-                tierLabel === "SAFE"
-                    ? "Safe to proceed normally; always double-check the exact address before signing in."
-                    : "Avoid opening links, entering credentials or OTPs, or downloading files until verified through official channels."
-            ));
+            : (d.recommendation ||
+                (tierLabel === "SAFE"
+                    ? "Safe to proceed normally; always confirm the exact domain name before signing in."
+                    : "Do not enter passwords, OTPs, or payment info, and avoid unverified downloads or links."));
 
         // Populate 4 Module-Specific Forensic Sections
         document.getElementById("fDetected").textContent = detectedText;
