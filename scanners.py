@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import io
+import re
 import time
 import cv2
 import numpy as np
 from PIL import Image
 
-MAX_DECODE_SECONDS = 7.5
+MAX_DECODE_SECONDS = 6.0
 
 
 def _pil_to_bgr(pil_img: Image.Image) -> np.ndarray:
@@ -86,35 +87,21 @@ def _build_variants(bgr: np.ndarray) -> list[np.ndarray]:
     h, w = bgr.shape[:2]
     variants: list[np.ndarray] = []
 
-    b_ch, g_ch, r_ch = cv2.split(bgr)
-    min_rgb = np.minimum(np.minimum(r_ch, g_ch), b_ch)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    _, sat, val = cv2.split(hsv)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    padded = _add_border(gray, 50)
+    _, otsu = cv2.threshold(padded, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    adapt = cv2.adaptiveThreshold(
+        padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 6
+    )
+    variants.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
+    variants.append(cv2.cvtColor(adapt, cv2.COLOR_GRAY2BGR))
 
-    module_signal = np.minimum(min_rgb, cv2.bitwise_not(sat))
-    k_size = max(3, min(11, int(min(h, w) * 0.015)))
-    if k_size % 2 == 0:
-        k_size += 1
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
-
-    for src in (module_signal, val, r_ch, b_ch):
-        padded = _add_border(src, 60)
-        _, otsu = cv2.threshold(padded, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        adapt = cv2.adaptiveThreshold(
-            padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 6
-        )
-        closed = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, k_close, iterations=1)
-        for cand in (otsu, adapt, closed):
-            variants.append(cv2.cvtColor(cand, cv2.COLOR_GRAY2BGR))
-
-    # Center logo mask candidates
-    if h >= 50 and w >= 50:
-        for ratio in (0.20, 0.28):
-            bh, bw = max(10, int(h * ratio)), max(10, int(w * ratio))
-            y1, x1 = (h - bh) // 2, (w - bw) // 2
-            knocked = bgr.copy()
-            knocked[y1 : y1 + bh, x1 : x1 + bw] = (255, 255, 255)
-            variants.append(_add_border(knocked, 60))
+    if h >= 60 and w >= 60:
+        bh, bw = max(12, int(h * 0.24)), max(12, int(w * 0.24))
+        y1, x1 = (h - bh) // 2, (w - bw) // 2
+        knocked = bgr.copy()
+        knocked[y1 : y1 + bh, x1 : x1 + bw] = (255, 255, 255)
+        variants.append(_add_border(knocked, 50))
 
     return variants
 
@@ -134,22 +121,20 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
 
     bgr = _pil_to_bgr(pil_img)
     h, w = bgr.shape[:2]
-    if max(h, w) > 1400:
-        bgr = _resize_scale(bgr, 1400.0 / max(h, w))
+    if max(h, w) > 1100:
+        bgr = _resize_scale(bgr, 1100.0 / max(h, w))
 
     detector = cv2.QRCodeDetector()
 
-    # Pass 1: Direct, bordered, multi-scale
-    for pad in (0, 40, 80):
+    for pad in (0, 48):
         bordered = _add_border(bgr, pad)
-        for scale in (1.0, 1.5, 2.5):
+        for scale in (1.0, 1.8):
             if _timed_out(start_ts):
                 return None
             found = _try_detector(detector, _resize_scale(bordered, scale))
             if found:
                 return found
 
-    # Pass 2: Channel/threshold/dot-close/logo-mask variants
     for var_bgr in _build_variants(bgr):
         if _timed_out(start_ts):
             return None
@@ -157,9 +142,8 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
         if found:
             return found
 
-    # Pass 3: Rotations
-    rot_base = _add_border(bgr, 60)
-    for angle in (-15.0, 15.0, 90.0, 180.0, 270.0):
+    rot_base = _add_border(bgr, 50)
+    for angle in (90.0, 180.0, 270.0):
         if _timed_out(start_ts):
             return None
         found = _try_detector(detector, _rotate_image(rot_base, angle))
@@ -167,6 +151,24 @@ def decode_qr_from_image(file_bytes: bytes) -> str | None:
             return found
 
     return None
+
+
+def _extract_pdf_text(file_bytes: bytes) -> str:
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(io.BytesIO(file_bytes))
+        pages_text = [(page.extract_text() or "").strip() for page in reader.pages[:15]]
+        joined = "\n".join(t for t in pages_text if t).strip()
+        if len(joined) >= 20:
+            return joined
+    except Exception:
+        pass
+
+    raw_txt = file_bytes.decode("latin-1", errors="ignore")
+    chunks = re.findall(r"\(([^()\\]{3,200})\)", raw_txt)
+    cleaned_chunks = [re.sub(r"\s+", " ", c).strip() for c in chunks if re.search(r"[A-Za-z0-9]", c)]
+    return " ".join(cleaned_chunks)
 
 
 def extract_text_from_document(file_bytes: bytes, filename: str = "") -> str:
@@ -179,9 +181,14 @@ def extract_text_from_document(file_bytes: bytes, filename: str = "") -> str:
     if name_lower.endswith((".txt", ".csv", ".log", ".md", ".json", ".xml", ".html")):
         for enc in ("utf-8", "latin-1", "cp1252"):
             try:
-                return file_bytes.decode(enc).strip()
+                return file_bytes.decode(enc).strip()[:10000]
             except Exception:
                 continue
+
+    if name_lower.endswith(".pdf") or file_bytes[:4] == b"%PDF":
+        pdf_text = _extract_pdf_text(file_bytes)
+        if pdf_text:
+            return pdf_text[:10000]
 
     try:
         pil_img = Image.open(io.BytesIO(file_bytes))
