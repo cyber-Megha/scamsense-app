@@ -135,7 +135,7 @@ function showResult(res) {
         return;
     }
 
-    const d = res.data || {};
+    const d = res.data || res || {};
     const score = Number(d.risk_score ?? 0);
 
     // 3-Tier Classification Logic: 0-30 SAFE, 31-60 SUSPICIOUS, 61-100 HIGH RISK
@@ -254,8 +254,10 @@ async function sendReq(endpoint, formData, name) {
     const controller = new AbortController();
     const timerId = setTimeout(() => controller.abort(), 55000);
     try {
-        const r = await fetch("/api/scan" + endpoint, {
+        const sep = endpoint.includes("?") ? "&" : "?";
+        const r = await fetch("/api/scan" + endpoint + sep + "_t=" + Date.now(), {
             method: "POST",
+            cache: "no-store",
             body: formData,
             signal: controller.signal
         });
