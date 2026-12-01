@@ -1,198 +1,202 @@
 from __future__ import annotations
 
+import io
+import time
 import cv2
 import numpy as np
+from PIL import Image
+
+MAX_DECODE_SECONDS = 7.5
 
 
-def _build_module_map(bgr: np.ndarray) -> np.ndarray:
-    """Build a normalized module-strength map from darkness, LAB L-channel, and saturation."""
-    b, g, r = cv2.split(bgr)
-    min_rgb = np.minimum(np.minimum(r, g), b).astype(np.float32)
-    darkness = np.clip(255.0 - min_rgb, 0.0, 255.0)
-
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
-    sat = hsv[:, :, 1]
-
-    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_dark = np.clip(255.0 - lab[:, :, 0], 0.0, 255.0)
-
-    combined = np.maximum(darkness, np.maximum(sat * 0.9, l_dark * 0.8))
-    max_val = float(combined.max())
-    if max_val > 0.0:
-        combined = (combined / max_val) * 255.0
-    return combined.astype(np.uint8)
+def _pil_to_bgr(pil_img: Image.Image) -> np.ndarray:
+    if pil_img.mode in ("RGBA", "LA") or ("transparency" in pil_img.info):
+        rgba = pil_img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        rgb = bg
+    else:
+        rgb = pil_img.convert("RGB")
+    return cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
 
 
-def _detect_finder_centers(strength: np.ndarray) -> list[tuple[float, float]]:
-    """Detect candidate finder pattern centers via 1:1:3:1:1 run-length scan (horizontal + vertical)."""
-    h, w = strength.shape[:2]
-    if h < 40 or w < 40:
-        return []
-
-    _, binary = cv2.threshold(strength, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel, iterations=1)
-
-    raw_points: list[tuple[float, float]] = []
-
-    def _scan_line(line: np.ndarray, fixed_coord: float, horizontal: bool) -> None:
-        runs: list[tuple[int, int]] = []
-        start = None
-        for idx, val in enumerate(line):
-            if val > 0 and start is None:
-                start = idx
-            elif val == 0 and start is not None:
-                runs.append((start, idx - start))
-                start = None
-        if start is not None:
-            runs.append((start, len(line) - start))
-
-        for i in range(len(runs) - 4):
-            lengths = [runs[j][1] for j in range(i, i + 5)]
-            total = sum(lengths)
-            if total < 12:
-                continue
-            unit = total / 7.0
-            if unit <= 0:
-                continue
-            ratios = [l / unit for l in lengths]
-            expected = [1.0, 1.0, 3.0, 1.0, 1.0]
-            if all(abs(a - b) <= 0.6 for a, b in zip(ratios, expected)):
-                mid = runs[i][0] + total / 2.0
-                if horizontal:
-                    raw_points.append((mid, fixed_coord))
-                else:
-                    raw_points.append((fixed_coord, mid))
-
-    step_y = max(1, h // 220)
-    for y in range(0, h, step_y):
-        _scan_line(binary[y], float(y), horizontal=True)
-
-    step_x = max(1, w // 220)
-    for x in range(0, w, step_x):
-        _scan_line(binary[:, x], float(x), horizontal=False)
-
-    clustered: list[tuple[float, float]] = []
-    for px, py in raw_points:
-        placed = False
-        for idx, (mx, my) in enumerate(clustered):
-            if ((px - mx) ** 2 + (py - my) ** 2) ** 0.5 < 22.0:
-                clustered[idx] = ((mx + px) / 2.0, (my + py) / 2.0)
-                placed = True
-                break
-        if not placed:
-            clustered.append((px, py))
-
-    return clustered
+def _add_border(img: np.ndarray, pad: int) -> np.ndarray:
+    if pad <= 0:
+        return img
+    val = 255 if img.ndim == 2 else (255, 255, 255)
+    return cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=val)
 
 
-def _order_quad_from_finders(points: list[tuple[float, float]]) -> np.ndarray | None:
-    """Order 3 finder centers into [top_left, top_right, bottom_right, bottom_left]."""
-    if len(points) < 3:
-        return None
-
-    pts = np.array(points, dtype=np.float32)
-    tl_idx = int(np.argmin(pts[:, 0] + pts[:, 1]))
-    tl = pts[tl_idx]
-
-    others = np.delete(pts, tl_idx, axis=0)
-    if len(others) < 2:
-        return None
-
-    tr_idx = int(np.argmax(others[:, 0]))
-    tr = others[tr_idx]
-
-    bl_candidates = np.delete(others, tr_idx, axis=0)
-    if len(bl_candidates) == 0:
-        return None
-    bl = bl_candidates[int(np.argmax(bl_candidates[:, 1]))]
-
-    if np.allclose(tr, bl, atol=3.0):
-        return None
-
-    br = tr + bl - tl
-    return np.array([tl, tr, br, bl], dtype=np.float32)
+def _resize_scale(img: np.ndarray, scale: float) -> np.ndarray:
+    if scale == 1.0:
+        return img
+    interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+    return cv2.resize(img, None, fx=scale, fy=scale, interpolation=interp)
 
 
-def _sample_grid(warped: np.ndarray, grid_size: int, center_ratio: float = 0.28) -> np.ndarray:
-    """Sample a grid_size x grid_size binary matrix while excluding center logo from threshold."""
-    side = warped.shape[0]
-    cell = side / float(grid_size)
-    vals = np.zeros((grid_size, grid_size), dtype=np.float32)
+def _rotate_image(img: np.ndarray, angle: float) -> np.ndarray:
+    if angle == 0:
+        return img
+    rot_map = {
+        90.0: cv2.ROTATE_90_CLOCKWISE,
+        180.0: cv2.ROTATE_180,
+        270.0: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }
+    if angle in rot_map:
+        return cv2.rotate(img, rot_map[angle])
 
-    for r in range(grid_size):
-        for c in range(grid_size):
-            y0 = max(0, int((r + 0.25) * cell))
-            y1 = min(side, max(y0 + 1, int((r + 0.75) * cell)))
-            x0 = max(0, int((c + 0.25) * cell))
-            x1 = min(side, max(x0 + 1, int((c + 0.75) * cell)))
-            patch = warped[y0:y1, x0:x1]
-            vals[r, c] = float(np.mean(patch)) if patch.size else 0.0
-
-    half = center_ratio / 2.0
-    c0 = int(grid_size * (0.5 - half))
-    c1 = int(grid_size * (0.5 + half))
-    mask = np.ones_like(vals, dtype=bool)
-    mask[c0:c1, c0:c1] = False
-
-    non_center = vals[mask]
-    threshold = float(np.median(non_center)) if non_center.size else float(np.median(vals))
-    return (vals >= threshold).astype(np.uint8)
-
-
-def _render_matrix_image(matrix: np.ndarray, cell_px: int = 14, pad_cells: int = 4) -> np.ndarray:
-    """Render a binary QR grid matrix into a clean BGR image for decoding."""
-    n = matrix.shape[0]
-    total = n + pad_cells * 2
-    canvas = np.full((total * cell_px, total * cell_px), 255, dtype=np.uint8)
-
-    for r in range(n):
-        for c in range(n):
-            if matrix[r, c] == 1:
-                y1 = (r + pad_cells) * cell_px
-                x1 = (c + pad_cells) * cell_px
-                canvas[y1 : y1 + cell_px, x1 : x1 + cell_px] = 0
-
-    return cv2.cvtColor(canvas, cv2.COLOR_GRAY2BGR)
-
-
-def decode_qr_custom_grid(bgr: np.ndarray, detector: cv2.QRCodeDetector | None = None) -> str | None:
-    """
-    Attempt structural decoding via 2D finder detection, perspective warp,
-    multi-version grid sampling, and clean matrix reconstruction.
-    """
-    if bgr is None or bgr.size == 0:
-        return None
-
-    qr_detector = detector or cv2.QRCodeDetector()
-    strength = _build_module_map(bgr)
-    centers = _detect_finder_centers(strength)
-    quad = _order_quad_from_finders(centers)
-    if quad is None:
-        return None
-
-    warp_dim = 460
-    dst = np.array(
-        [
-            [40.0, 40.0],
-            [warp_dim - 40.0, 40.0],
-            [warp_dim - 40.0, warp_dim - 40.0],
-            [40.0, warp_dim - 40.0],
-        ],
-        dtype=np.float32,
+    h, w = img.shape[:2]
+    mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
+    fill = 255 if img.ndim == 2 else (255, 255, 255)
+    return cv2.warpAffine(
+        img,
+        mat,
+        (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=fill,
     )
-    transform = cv2.getPerspectiveTransform(quad, dst)
-    warped = cv2.warpPerspective(strength, transform, (warp_dim, warp_dim))
 
-    for grid_n in (21, 25, 29, 33, 37, 41, 45):
-        for c_ratio in (0.22, 0.30):
-            matrix = _sample_grid(warped, grid_n, center_ratio=c_ratio)
-            rebuilt = _render_matrix_image(matrix, cell_px=14, pad_cells=4)
+
+def _try_detector(detector: cv2.QRCodeDetector, img: np.ndarray) -> str | None:
+    try:
+        data, _, _ = detector.detectAndDecode(img)
+        if data and data.strip():
+            return data.strip()
+    except Exception:
+        pass
+
+    try:
+        ok, decoded_list, _, _ = detector.detectAndDecodeMulti(img)
+        if ok and decoded_list:
+            for item in decoded_list:
+                if item and item.strip():
+                    return item.strip()
+    except Exception:
+        pass
+
+    return None
+
+
+def _timed_out(start_ts: float) -> bool:
+    return (time.monotonic() - start_ts) >= MAX_DECODE_SECONDS
+
+
+def _build_variants(bgr: np.ndarray) -> list[np.ndarray]:
+    h, w = bgr.shape[:2]
+    variants: list[np.ndarray] = []
+
+    b_ch, g_ch, r_ch = cv2.split(bgr)
+    min_rgb = np.minimum(np.minimum(r_ch, g_ch), b_ch)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    _, sat, val = cv2.split(hsv)
+
+    module_signal = np.minimum(min_rgb, cv2.bitwise_not(sat))
+    k_size = max(3, min(11, int(min(h, w) * 0.015)))
+    if k_size % 2 == 0:
+        k_size += 1
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+
+    for src in (module_signal, val, r_ch, b_ch):
+        padded = _add_border(src, 60)
+        _, otsu = cv2.threshold(padded, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        adapt = cv2.adaptiveThreshold(
+            padded, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 6
+        )
+        closed = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, k_close, iterations=1)
+        for cand in (otsu, adapt, closed):
+            variants.append(cv2.cvtColor(cand, cv2.COLOR_GRAY2BGR))
+
+    # Center logo mask candidates
+    if h >= 50 and w >= 50:
+        for ratio in (0.20, 0.28):
+            bh, bw = max(10, int(h * ratio)), max(10, int(w * ratio))
+            y1, x1 = (h - bh) // 2, (w - bw) // 2
+            knocked = bgr.copy()
+            knocked[y1 : y1 + bh, x1 : x1 + bw] = (255, 255, 255)
+            variants.append(_add_border(knocked, 60))
+
+    return variants
+
+
+def decode_qr_from_image(file_bytes: bytes) -> str | None:
+    """Decode QR code from image bytes using PIL + OpenCV."""
+    if not file_bytes:
+        return None
+
+    start_ts = time.monotonic()
+
+    try:
+        pil_img = Image.open(io.BytesIO(file_bytes))
+        pil_img.load()
+    except Exception:
+        return None
+
+    bgr = _pil_to_bgr(pil_img)
+    h, w = bgr.shape[:2]
+    if max(h, w) > 1400:
+        bgr = _resize_scale(bgr, 1400.0 / max(h, w))
+
+    detector = cv2.QRCodeDetector()
+
+    # Pass 1: Direct, bordered, multi-scale
+    for pad in (0, 40, 80):
+        bordered = _add_border(bgr, pad)
+        for scale in (1.0, 1.5, 2.5):
+            if _timed_out(start_ts):
+                return None
+            found = _try_detector(detector, _resize_scale(bordered, scale))
+            if found:
+                return found
+
+    # Pass 2: Channel/threshold/dot-close/logo-mask variants
+    for var_bgr in _build_variants(bgr):
+        if _timed_out(start_ts):
+            return None
+        found = _try_detector(detector, var_bgr)
+        if found:
+            return found
+
+    # Pass 3: Rotations
+    rot_base = _add_border(bgr, 60)
+    for angle in (-15.0, 15.0, 90.0, 180.0, 270.0):
+        if _timed_out(start_ts):
+            return None
+        found = _try_detector(detector, _rotate_image(rot_base, angle))
+        if found:
+            return found
+
+    return None
+
+
+def extract_text_from_document(file_bytes: bytes, filename: str = "") -> str:
+    """Extract readable text or QR content from uploaded document bytes."""
+    if not file_bytes:
+        return ""
+
+    name_lower = (filename or "").lower()
+
+    if name_lower.endswith((".txt", ".csv", ".log", ".md", ".json", ".xml", ".html")):
+        for enc in ("utf-8", "latin-1", "cp1252"):
             try:
-                data, _, _ = qr_detector.detectAndDecode(rebuilt)
-                if data and data.strip():
-                    return data.strip()
+                return file_bytes.decode(enc).strip()
             except Exception:
                 continue
 
-    return None
+    try:
+        pil_img = Image.open(io.BytesIO(file_bytes))
+        pil_img.load()
+        qr_text = decode_qr_from_image(file_bytes)
+        if qr_text:
+            return qr_text
+    except Exception:
+        pass
+
+    chars: list[str] = []
+    for b in file_bytes:
+        if 32 <= b <= 126 or b in (10, 13, 9):
+            chars.append(chr(b))
+        else:
+            chars.append(" ")
+    cleaned = " ".join("".join(chars).split())
+    return cleaned[:10000]
