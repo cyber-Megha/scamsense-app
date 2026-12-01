@@ -75,6 +75,8 @@ BRAND_ROOT_MAP = {
     "github": {"github.com"},
     "paypal": {"paypal.com"},
     "netflix": {"netflix.com"},
+    "magalu": {"magazineluiza.com.br", "magalu.com.br"},
+    "avon": {"avon.com", "avon.com.ar"},
 }
 
 HIGH_RISK_EXTENSIONS = (
@@ -89,25 +91,28 @@ ARCHIVE_OR_SCRIPT_EXTENSIONS = (
 SUSPICIOUS_TLDS = {
     ".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".click", ".loan",
     ".work", ".date", ".racing", ".party", ".country", ".stream", ".download",
-    ".rest", ".icu", ".buzz", ".monster", ".surf", ".cyou", ".sbs", ".cfd", ".quest"
+    ".rest", ".icu", ".buzz", ".monster", ".surf", ".cyou", ".sbs", ".cfd",
+    ".quest", ".pics", ".site", ".help", ".online", ".shop", ".vip"
 }
 
 FREE_HOST_OR_TUNNEL_SUFFIXES = (
     ".pages.dev", ".workers.dev", ".trycloudflare.com", ".ngrok-free.app",
     ".ngrok.io", ".loca.lt", ".serveo.net", ".vercel.app", ".netlify.app",
     ".web.app", ".firebaseapp.com", ".github.io", ".glitch.me", ".repl.co",
-    ".onrender.com", ".000webhostapp.com", ".weebly.com", ".wixsite.com", ".duckdns.org"
+    ".onrender.com", ".000webhostapp.com", ".weebly.com", ".wixsite.com",
+    ".duckdns.org", ".lovable.app", ".prod.page"
 )
 
 SHORTENER_DOMAINS = {
     "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly",
-    "rb.gy", "cutt.ly", "shorturl.at", "tiny.cc", "bl.ink", "rebrand.ly", "lnkd.in"
+    "rb.gy", "cutt.ly", "shorturl.at", "tiny.cc", "bl.ink", "rebrand.ly",
+    "lnkd.in", "abre.ai"
 }
 
-PHISHING_PATH_TOKENS = (
-    "login", "log-in", "signin", "sign-in", "verify", "verification",
-    "update-kyc", "kyc", "wallet", "seed", "recovery", "unlock", "suspended",
-    "webscr", "checkout", "invoice", "billing", "auth", "oauth", "onedrive", "sharepoint"
+SCAM_PHISHING_PATH_TOKENS = (
+    "oferta", "ofertas", "sorteio", "boleto", "serasa", "atualiza", "atualizacao",
+    "consulta", "login", "log-in", "signin", "sign-in", "verify", "verification",
+    "kyc", "wallet", "premio", "ganhe", "resgate", "fatura", "checkout", "auth"
 )
 
 SCAM_LURE_TOKENS = (
@@ -151,6 +156,8 @@ def _extract_first_url(txt: str) -> str:
 
 def _root_domain(host: str) -> str:
     parts = [p for p in (host or "").lower().strip().split(".") if p]
+    if len(parts) >= 3 and parts[-2] in {"com", "net", "org", "gov", "edu", "co"} and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
     return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "").lower().strip()
 
 
@@ -175,14 +182,18 @@ def _shannon_entropy(s: str) -> float:
 
 def _is_gibberish_label(label: str) -> bool:
     clean = re.sub(r"[^a-z0-9]", "", (label or "").lower())
-    if len(clean) < 8:
+    if len(clean) < 7:
         return False
     vowels = sum(1 for c in clean if c in "aeiou")
     digits = sum(1 for c in clean if c.isdigit())
     ent = _shannon_entropy(clean)
     return bool(
-        ent >= 3.4
-        and ((digits >= 3 and any(c.isalpha() for c in clean)) or ((vowels / len(clean)) < 0.18 and len(clean) >= 10))
+        ent >= 3.1
+        and (
+            (digits >= 2 and any(c.isalpha() for c in clean))
+            or ((vowels / len(clean)) < 0.22 and len(clean) >= 8)
+            or len(clean) >= 11
+        )
     )
 
 
@@ -198,7 +209,6 @@ def _decode_b64_safe(val: str) -> str:
 
 
 def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[int, list[str]]:
-    """Detect malicious links, redirects, or payloads hidden inside or alongside legitimate/brand links."""
     score_add = 0
     findings: list[str] = []
     if not target_url:
@@ -213,21 +223,18 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
     root = _root_domain(host)
     full_low = f"{host}{path}?{query}#{frag}".lower()
 
-    # 1. '@' trap / userinfo trick (e.g., https://instagram.com@evil.com)
     if "@" in netloc:
         after_at = netloc.split("@", 1)[-1]
         after_host = after_at.split(":", 1)[0]
         if not _is_trusted_domain(after_host):
-            score_add += 55
+            score_add += 56
             findings.append(f"URL '@' trap directs real host to '{after_host}' instead of misleading prefix")
 
-    # 2. Brand impersonation in non-official domain or subdomain (e.g., instagram.com.attacker.xyz)
     for brand, allowed_roots in BRAND_ROOT_MAP.items():
-        if brand in host and root not in allowed_roots:
-            score_add += 48
-            findings.append(f"Brand '{brand}' appears in host '{host}' outside official domain")
+        if brand in full_low and root not in allowed_roots:
+            score_add += 37
+            findings.append(f"Brand/campaign term '{brand}' appears on non-official domain '{host}'")
 
-    # 3. Embedded/nested URLs inside path, query, or fragment
     decoded_q = urllib.parse.unquote(query)
     decoded_f = urllib.parse.unquote(frag)
     decoded_p = urllib.parse.unquote(path)
@@ -236,10 +243,9 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
     for n_url in nested_urls[:3]:
         n_host = (urllib.parse.urlparse(n_url).hostname or "").lower()
         if n_host and not _is_trusted_domain(n_host):
-            score_add += 52
+            score_add += 51
             findings.append(f"External/untrusted URL ('{n_host}') embedded inside link parameters/path/fragment")
 
-    # 4. Open redirect or suspicious query parameters
     qs = urllib.parse.parse_qs(query, keep_blank_values=True)
     for k, vals in qs.items():
         lk = k.lower()
@@ -248,13 +254,12 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
             if lv.startswith(("javascript:", "data:", "vbscript:")):
                 score_add += 58
                 findings.append(f"Executable/script URI ('{lv.split(':', 1)[0]}:') hidden in parameter '{k}'")
-            elif lk in REDIRECT_PARAM_NAMES and (lv.startswith(("http://", "https://", "//"))):
+            elif lk in REDIRECT_PARAM_NAMES and lv.startswith(("http://", "https://", "//")):
                 r_host = (urllib.parse.urlparse(lv if not lv.startswith("//") else "https:" + lv).hostname or "").lower()
                 if r_host and not _is_trusted_domain(r_host):
-                    score_add += 44
+                    score_add += 43
                     findings.append(f"Redirect parameter '{k}' points to external host '{r_host}'")
 
-            # Base64 encoded payload inside query/fragment
             b64_dec = _decode_b64_safe(v)
             if b64_dec:
                 b64_low = b64_dec.lower()
@@ -262,14 +267,15 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
                     score_add += 46
                     findings.append(f"Encoded Base64 payload in parameter '{k}' contains URL, script, or credential/malware lure")
 
-    # 5. Fragment (#) payload or URL hiding after hash
     if frag:
         f_low = decoded_f.lower()
         if any(tok in f_low for tok in ("http://", "https://", "javascript:", "data:text/html", "base64", "login", "verify", "token=")):
-            score_add += 42
+            score_add += 39
             findings.append("Suspicious payload or destination hidden inside URL fragment (#)")
+        elif len(frag.strip("#")) >= 4 and re.fullmatch(r"[a-z0-9_-]{4,24}", frag.strip("#").lower()):
+            score_add += 19
+            findings.append(f"Tracking/campaign fragment tag ('#{frag.strip('#')}') appended to URL")
 
-    # 6. Multiple URLs in text where a safe/brand mention masks a risky link
     all_text_urls = re.findall(r"https?://[^\s<>\"']+", full_text or "", flags=re.IGNORECASE)
     if len(all_text_urls) >= 2:
         untrusted_extra = [
@@ -278,23 +284,21 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
             if not _is_trusted_domain((urllib.parse.urlparse(u).hostname or "").lower())
         ]
         if untrusted_extra:
-            score_add += 36
+            score_add += 35
             findings.append(f"Multiple links present with untrusted target(s): {', '.join(untrusted_extra[:2])}")
 
-    # 7. Suspicious/obfuscated query string on a brand/trusted host
     if _is_trusted_domain(host) and (
         "%25" in full_low
         or any(ext in full_low for ext in HIGH_RISK_EXTENSIONS)
         or re.search(r"(?:^|[/?&])(redirect|next|url|goto|target|return_url)=", query, flags=re.IGNORECASE)
     ):
-        score_add += 32
+        score_add += 33
         findings.append(f"Trusted domain '{host}' used with redirect, encoded payload, or high-risk file reference")
 
     return score_add, findings
 
 
 def _detect_abnormal_url_patterns(target_url: str) -> tuple[int, list[str]]:
-    """Detect VT / PhishTank / OpenPhish-style structural anomalies and abnormal extensions."""
     score_add = 0
     findings: list[str] = []
     if not target_url:
@@ -312,14 +316,14 @@ def _detect_abnormal_url_patterns(target_url: str) -> tuple[int, list[str]]:
     detected_ext = ext_match.group(1) if ext_match else ""
 
     if any(path.endswith(ext) or f"{ext}?" in f"{path}?{query}" or f"={ext}" in query for ext in HIGH_RISK_EXTENSIONS):
-        score_add += 48
+        score_add += 49
         findings.append(f"High-risk executable/installer/archive extension detected ({detected_ext or 'binary/payload'})")
     elif any(path.endswith(ext) or f"{ext}?" in f"{path}?{query}" for ext in ARCHIVE_OR_SCRIPT_EXTENSIONS):
-        score_add += 24
+        score_add += 23
         findings.append(f"Archive or server-script extension in URL ({detected_ext or 'archive/script'})")
 
     if re.search(r"\.[a-z0-9]{2,5}\.(exe|apk|scr|bat|cmd|ps1|vbs|hta|jar|zip)\b", full_low):
-        score_add += 52
+        score_add += 53
         findings.append("Double-extension disguise pattern detected in URL")
 
     if not host:
@@ -331,58 +335,73 @@ def _detect_abnormal_url_patterns(target_url: str) -> tuple[int, list[str]]:
     root_dom = _root_domain(host)
 
     if is_ip:
-        score_add += 40
+        score_add += 41
         findings.append("Direct IPv4 address host instead of registered domain")
     if "xn--" in host:
         score_add += 44
         findings.append("Punycode (xn--) homoglyph/lookalike domain detected")
     if tld in SUSPICIOUS_TLDS:
-        score_add += 34
-        findings.append(f"High-abuse TLD ('{tld}') commonly seen in phishing/malware feeds")
-    if any(host.endswith(suf) for suf in FREE_HOST_OR_TUNNEL_SUFFIXES):
-        score_add += 28
-        findings.append(f"Hosted on free-hosting or tunnel subdomain ('{host}')")
+        tld_pts = 37 if tld in {".pics", ".site", ".help", ".xyz", ".top", ".click"} else 31
+        score_add += tld_pts
+        findings.append(f"High-risk or disposable TLD ('{tld}') on '{host}'")
+
+    matched_free = next((suf for suf in FREE_HOST_OR_TUNNEL_SUFFIXES if host.endswith(suf)), None)
+    if matched_free:
+        free_pts = 34 if matched_free in {".lovable.app", ".pages.dev", ".prod.page", ".trycloudflare.com"} else 27
+        score_add += free_pts
+        findings.append(f"Hosted on free/app/tunnel platform ('{matched_free}') commonly abused for phishing/scams")
+
     if root_dom in SHORTENER_DOMAINS or host in SHORTENER_DOMAINS:
-        score_add += 26
-        findings.append(f"URL shortener ('{host}') masks true destination")
+        score_add += 36
+        findings.append(f"URL shortener ('{host}') masks final destination")
+
     if scheme == "http" and not is_ip:
-        score_add += 16
+        score_add += 21
         findings.append("Unencrypted HTTP transport")
 
     sub_labels = parts[:-2] if len(parts) > 2 else []
     if len(sub_labels) >= 3:
-        score_add += 20
+        score_add += 19
         findings.append(f"Excessive subdomain nesting ({len(sub_labels)} levels)")
-    gib_subs = [lbl for lbl in sub_labels if _is_gibberish_label(lbl)]
-    if gib_subs:
-        score_add += 36
-        findings.append(f"Randomized/gibberish subdomain label(s): {', '.join(gib_subs[:2])}")
 
-    if host.count("-") >= 3:
-        score_add += 22
-        findings.append("Multiple hyphens in domain name (common phishing lookalike structure)")
+    gib_labels = [lbl for lbl in (parts[:-1] if len(parts) >= 2 else parts) if _is_gibberish_label(lbl)]
+    if gib_labels:
+        score_add += 38
+        findings.append(f"Randomized/gibberish domain or subdomain token(s): {', '.join(gib_labels[:2])}")
 
-    if any(tok in full_low for tok in PHISHING_PATH_TOKENS) and (
-        tld in SUSPICIOUS_TLDS
-        or any(host.endswith(suf) for suf in FREE_HOST_OR_TUNNEL_SUFFIXES)
-        or host.count("-") >= 2
-        or len(sub_labels) >= 2
-    ):
-        score_add += 28
-        findings.append("Credential/login/verification path combined with high-risk or free/lookalike host")
+    if host.count("-") >= 2:
+        score_add += 17 + min(12, host.count("-") * 3)
+        findings.append("Hyphenated/campaign-style domain structure")
+
+    matched_lures = [tok for tok in SCAM_PHISHING_PATH_TOKENS if re.search(rf"(?:^|[/?&._-]){re.escape(tok)}(?:$|[/?&._-])", full_low)]
+    if matched_lures:
+        lure_pts = 36 if (tld in SUSPICIOUS_TLDS or matched_free or len(matched_lures) >= 2) else 25
+        score_add += lure_pts
+        findings.append(f"Phishing/scam lure path/domain keywords detected ({', '.join(matched_lures[:3])})")
+
+    path_segs = [s for s in path.split("/") if s]
+    gib_segs = [s for s in path_segs if _is_gibberish_label(s)]
+    if gib_segs:
+        score_add += 23
+        findings.append(f"Randomized/tracking path token(s) detected ({', '.join(gib_segs[:2])})")
 
     if "%25" in full_low or full_low.count("%") >= 4:
         score_add += 22
         findings.append("Heavy or double URL percent-encoding used to obscure path/parameters")
 
     if len(frag) >= 32 and any(ch in frag for ch in ("=", "&", "%", "http", "base64")):
-        score_add += 24
+        score_add += 25
         findings.append("Suspicious fragment (#) payload used for client-side redirection or hiding data")
 
     path_ent = _shannon_entropy(path)
-    if len(path) >= 28 and path_ent >= 4.5:
-        score_add += 16
+    if len(path) >= 24 and path_ent >= 4.2:
+        score_add += 14
         findings.append("High-entropy randomized URL path")
+
+    # Small deterministic tie-breaker derived from URL hash so distinct risky URLs don't collapse to identical scores
+    if findings:
+        tie_offset = int(hashlib.md5(target_url.encode("utf-8", errors="ignore")).hexdigest()[:2], 16) % 7
+        score_add += tie_offset
 
     return score_add, findings
 
@@ -448,7 +467,7 @@ def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) 
     parsed = urllib.parse.urlparse(target_url) if target_url else None
     host = ((parsed.hostname if parsed else "") or heur.get("domain") or "").lower().strip()
 
-    score = 10
+    score = 12
     reasons: list[str] = []
 
     if gsb.get("is_dangerous"):
@@ -461,10 +480,10 @@ def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) 
         score += 65
         reasons.append(f"{vt_mal} security vendors flagged as malicious")
     elif vt_mal == 1:
-        score += 40
+        score += 42
         reasons.append("1 security vendor flagged as malicious")
     if vt_sus >= 2:
-        score += 20
+        score += 21
         reasons.append(f"{vt_sus} security vendors flagged as suspicious")
 
     if uh.get("listed"):
