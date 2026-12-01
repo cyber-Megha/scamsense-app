@@ -398,7 +398,6 @@ def _detect_abnormal_url_patterns(target_url: str) -> tuple[int, list[str]]:
         score_add += 14
         findings.append("High-entropy randomized URL path")
 
-    # Small deterministic tie-breaker derived from URL hash so distinct risky URLs don't collapse to identical scores
     if findings:
         tie_offset = int(hashlib.md5(target_url.encode("utf-8", errors="ignore")).hexdigest()[:2], 16) % 7
         score_add += tie_offset
@@ -450,7 +449,7 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
     return None
 
 
-def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) -> tuple[int, list[str]]:
+def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) -> tuple[int, list[str], str, str]:
     data = intel or {}
     report = data if ("behaviour" in data or "heuristics" in data or "google_safe_browsing" in data) else next(
         iter(data.get("embedded_urls_intel") or []), {}
@@ -466,6 +465,7 @@ def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) 
     target_url = _extract_first_url(text_data) or (beh.get("final_url") or "")
     parsed = urllib.parse.urlparse(target_url) if target_url else None
     host = ((parsed.hostname if parsed else "") or heur.get("domain") or "").lower().strip()
+    scheme = ((parsed.scheme if parsed else "") or (heur.get("protocol") or "https")).upper()
 
     score = 12
     reasons: list[str] = []
@@ -508,7 +508,12 @@ def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) 
         and trick_score == 0
         and pat_score == 0
     ):
-        return 12, [f"Recognized legitimate domain ('{host}') with no threat feed, hidden payload, or structural anomalies"]
+        what_detected = f"{content_type}: {target_url or host} (Protocol: {scheme})"
+        evidence = f"Risk Index: 12/100 | Domain: {host} | Scheme: {scheme} | Threat Feeds: Clean (GSB/VT/URLhaus) | Redirect/Payload Tricks: None"
+        return 12, [
+            f"Verified well-known domain '{host}' over {scheme} with no malicious feed hits",
+            "No open redirects, encoded payloads, lookalike domains, or suspicious extensions detected",
+        ], what_detected, evidence
 
     if dom_age.get("checked") and dom_age.get("is_newly_registered"):
         age_d = dom_age.get("age_days")
@@ -558,10 +563,16 @@ def _evaluate_score_and_reasons(content_type: str, text_data: str, intel: dict) 
 
     if not reasons:
         score = 15
-        reasons.append("No malicious indicators, hidden payloads, or abnormal URL patterns detected")
+        reasons.append("No phishing lures, malware extensions, hidden redirects, or risky domain signals found")
 
     clamped = max(0, min(100, int(score)))
-    return clamped, reasons[:8]
+    target_label = target_url or host or (text_data or "").strip()[:90] or content_type
+    what_detected = f"{content_type}: {target_label}"
+    evidence = (
+        f"Risk Index: {clamped}/100 | Host: {host or 'N/A'} | Scheme: {scheme} | "
+        f"Signals Matched: {len(reasons)} ({'; '.join(reasons[:2]) if reasons else 'Clean'})"
+    )
+    return clamped, reasons[:8], what_detected, evidence
 
 
 def _prune_cache() -> None:
@@ -592,42 +603,69 @@ def analyze_threat(
     if cached and (time.monotonic() - cached[0]) <= CACHE_TTL_SECONDS:
         return dict(cached[1])
 
-    risk_score, reasons = _evaluate_score_and_reasons(content_type, text_data or "", extra_intel or {})
+    risk_score, reasons, what_detected, technical_evidence = _evaluate_score_and_reasons(
+        content_type, text_data or "", extra_intel or {}
+    )
     tier = get_tier(risk_score)
 
-    ai_summary = ""
+    why_status = "; ".join(reasons[:4])
+
+    if tier == "SAFE":
+        user_impact = (
+            "Low risk to your browser, personal data, or account when accessed through the official domain. "
+            "Still watch out for spoofed lookalike links or unexpected prompts."
+        )
+        recommendation = (
+            "Safe to proceed using official channels, while maintaining standard browsing caution."
+        )
+        default_summary = (
+            f"{what_detected} passed domain, structural, and threat checks with a low risk score of {risk_score}/100."
+        )
+    elif tier == "SUSPICIOUS":
+        user_impact = (
+            "Interacting with this content could lead to misleading redirects, credential harvesting, "
+            "unwanted tracking, or deceptive offers if the destination is untrusted."
+        )
+        recommendation = (
+            "Do not enter passwords, OTPs, or payment details right away; verify the source independently first."
+        )
+        default_summary = (
+            f"{what_detected} triggered suspicious indicators ({why_status}) with a {risk_score}/100 risk score."
+        )
+    else:
+        user_impact = (
+            "High likelihood of phishing, credential theft, financial/UPI scam, or malicious file/payload "
+            "delivery that can compromise accounts, funds, or device security."
+        )
+        recommendation = (
+            "Block or avoid opening this link/payload immediately; do not download files, share credentials, or pay."
+        )
+        default_summary = (
+            f"High-risk threat signals detected for {what_detected} ({why_status}) at {risk_score}/100."
+        )
+
+    ai_summary = default_summary
     if (time.monotonic() - start_ts) < (MAX_PIPELINE_SECONDS - 1.5):
         summary_prompt = (
-            f"Analyze this {content_type} in 2 concise sentences for a user safety scanner.\n"
-            f"Computed Tier: {tier} (Score: {risk_score}/100)\n"
-            f"Key Findings: {'; '.join(reasons[:4])}\n"
-            f"Input: {(text_data or '')[:800]}"
+            f"Write a concise 2-sentence security explanation for {content_type}.\n"
+            f"Detected: {what_detected}\n"
+            f"Verdict: {tier} ({risk_score}/100)\n"
+            f"Reasons: {why_status}\n"
+            f"User Impact: {user_impact}"
         )
         ai_out = _call_gemini_safe(summary_prompt, image_bytes=image_bytes)
-        if ai_out:
+        if ai_out and len(ai_out.strip()) >= 25:
             ai_summary = ai_out.strip()
-
-    if not ai_summary:
-        if tier == "SAFE":
-            ai_summary = f"This {content_type.lower()} appears safe based on domain, structural, and threat intelligence checks."
-        elif tier == "SUSPICIOUS":
-            ai_summary = f"This {content_type.lower()} shows suspicious traits ({'; '.join(reasons[:2])}). Proceed with caution."
-        else:
-            ai_summary = f"High-risk indicators detected ({'; '.join(reasons[:2])}). Avoid interacting with or trusting this content."
-
-    recommendation = (
-        "Safe to proceed, while keeping standard security awareness."
-        if tier == "SAFE"
-        else "Verify the source independently before clicking links, sharing credentials, or making payments."
-        if tier == "SUSPICIOUS"
-        else "Do not open links, enter credentials, download files, or send money to this source."
-    )
 
     result = {
         "content_type": content_type,
         "risk_score": risk_score,
         "risk_tier": tier,
         "verdict": tier,
+        "what_detected": what_detected,
+        "why_status": why_status,
+        "user_impact": user_impact,
+        "technical_evidence": technical_evidence,
         "reasons": reasons,
         "summary": ai_summary,
         "recommendation": recommendation,
