@@ -7,13 +7,12 @@ async def scan_qr(file: UploadFile = File(...)):
         qr_payload = decode_qr_from_image(file_bytes)
 
         if not qr_payload:
-            # Stylized/dot/logo QR fallback: analyze visually instead of hard failing
             fallback_res = analyze_threat(
                 content_type="QR Code Image (Stylized / Undecoded Payload)",
                 text_data=(
                     "Uploaded QR image could not be decoded by standard/dot QR passes "
-                    "(common with artistic dot/gradient/logo QR codes). Inspect visual cues, "
-                    "logo/branding, and blind-QR scan risk."
+                    "(common with stylized dot, gradient, or logo QR codes). Inspect visual cues, "
+                    "branding/logo context, and blind-QR scan risk."
                 ),
                 image_bytes=file_bytes,
                 extra_intel=None,
