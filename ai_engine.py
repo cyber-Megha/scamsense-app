@@ -364,4 +364,458 @@ def _prepare_image_for_vision(image_bytes: bytes) -> Image.Image:
 
 def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | None:
     if not gemini_client:
-        return
+        return None
+
+    contents: list = [prompt]
+    if image_bytes:
+        try:
+            contents.append(_prepare_image_for_vision(image_bytes))
+        except Exception:
+            pass
+
+    for model_name in GEMINI_MODELS:
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(
+                    gemini_client.models.generate_content,
+                    model=model_name,
+                    contents=contents,
+                )
+                resp = fut.result(timeout=6.0)
+            txt = getattr(resp, "text", None)
+            if txt and len(txt.strip()) >= 80:
+                return txt.strip()
+        except FuturesTimeoutError:
+            continue
+        except Exception:
+            continue
+
+    return None
+
+
+def _summarize_behaviour(beh: dict, scheme: str) -> str:
+    if not beh:
+        return f"{scheme} inspected (no live HTTP trace)"
+    status = beh.get("http_status")
+    redirs = int(beh.get("redirect_count") or 0)
+    final_u = beh.get("final_url") or ""
+    final_host = (urllib.parse.urlparse(final_u).hostname or "").lower() if final_u else ""
+    parts: list[str] = []
+    if status:
+        parts.append(f"HTTP {status}")
+    if redirs > 0:
+        parts.append(f"{redirs} redirect(s)" + (f" -> {final_host}" if final_host else ""))
+    else:
+        parts.append("direct response")
+    if beh.get("external_form_actions"):
+        parts.append("external form action")
+    if beh.get("hidden_iframes", 0) >= 2:
+        parts.append(f"{beh.get('hidden_iframes')} hidden iframes")
+    if beh.get("urgency_keywords_found"):
+        parts.append(f"keywords: {', '.join(beh['urgency_keywords_found'][:3])}")
+    return ", ".join(parts) if parts else f"{scheme} inspected"
+
+
+def _build_verdict_report(
+    content_type: str,
+    tier: str,
+    score: int,
+    target_url: str,
+    host: str,
+    scheme: str,
+    reasons: list[str],
+    text_data: str,
+    intel_notes: list[str],
+    beh_summary: str,
+) -> tuple[str, str, str, str, str, list[str]]:
+    mod_name = _module_context_label(content_type)
+    cleaned_snippet = " ".join((text_data or "").split())[:180]
+    target_label = target_url or host or cleaned_snippet or content_type
+
+    if target_url:
+        what_detected = (
+            f"[{mod_name}] Inspected '{target_label}' — host '{host or 'unknown'}' over {scheme}. "
+            f"Behaviour: {beh_summary}."
+        )
+    elif host:
+        what_detected = (
+            f"[{mod_name}] Inspected domain '{host}' ({scheme}) in {content_type} input. "
+            f"Behaviour: {beh_summary}."
+        )
+    else:
+        what_detected = (
+            f"[{mod_name}] Inspected {content_type} content: '{cleaned_snippet or 'Submitted payload'}'."
+        )
+
+    if tier == "SAFE":
+        safe_reasons = [
+            f"{mod_name} analyzed '{host or target_label}' and found no malicious feed hits, deceptive traps, dangerous extensions, or high-risk scam keywords.",
+            f"Observed URL structure, protocol ({scheme}), and page behaviour did not show active risk indicators.",
+        ]
+        why_status = (
+            f"Verdict is SAFE ({score}/100) because {mod_name} did not detect active threat-feed flags, "
+            f"deceptive URL traps, external credential/form risks, or high-risk scam/malware keywords for '{host or target_label}'."
+        )
+        user_impact = (
+            f"Low immediate risk from this {content_type or 'input'} scan. Normal use on '{host or target_label}' "
+            f"appears safe based on observed signals, though you should always confirm the exact domain before entering "
+            f"passwords, OTPs, UPI PINs, or payment details."
+        )
+        recommendation = (
+            "Safe to proceed with normal caution—verify the exact website address or sender before sharing "
+            "sensitive login, banking, or personal information."
+        )
+        technical_evidence = (
+            f"Module: {mod_name} | Verdict: SAFE ({score}/100) | Host: {host or 'N/A'} | "
+            f"Protocol: {scheme} | Behaviour: {beh_summary} | Flags: None"
+        )
+        return what_detected, why_status, user_impact, technical_evidence, recommendation, safe_reasons
+
+    all_signals = reasons + [n for n in intel_notes if n not in reasons]
+    joined_signals = "; ".join(all_signals[:5]) if all_signals else f"{mod_name} behaviour/keyword caution"
+
+    if tier == "SUSPICIOUS":
+        why_status = (
+            f"Verdict is SUSPICIOUS ({score}/100) because {mod_name} detected caution signals ({joined_signals}) "
+            f"that may obscure the final destination, redirect traffic, or contain unverified elements."
+        )
+        user_impact = (
+            f"Interacting with this {content_type or 'input'} without verification may lead to an unexpected landing "
+            f"page, misleading prompts, or exposing information to an unverified source."
+        )
+        recommendation = (
+            "Hold off before entering credentials, OTPs, or payment info—verify the source independently through an "
+            "official website or app and avoid unverified redirects or downloads."
+        )
+    else:
+        why_status = (
+            f"Verdict is HIGH RISK ({score}/100) because {mod_name} detected strong threat indicators ({joined_signals}) "
+            f"associated with phishing traps, financial/UPI scams, deceptive redirects, or risky payloads."
+        )
+        user_impact = (
+            f"High risk of account/credential compromise, financial or UPI loss, social-engineering manipulation, or "
+            f"downloading harmful/disguised files if you proceed with this {content_type or 'input'}."
+        )
+        recommendation = (
+            "Do not open the link, scan/pay via an unverified QR code, or download/run files from it. Block or discard "
+            "the source and visit official services directly via trusted bookmarks or apps."
+        )
+
+    technical_evidence = (
+        f"Module: {mod_name} | Verdict: {tier} ({score}/100) | Host: {host or 'N/A'} | "
+        f"Protocol: {scheme} | Behaviour: {beh_summary} | Signals: {joined_signals}"
+    )
+    return what_detected, why_status, user_impact, technical_evidence, recommendation, all_signals[:8]
+
+
+def _build_detailed_fallback_explanation(
+    content_type: str,
+    tier: str,
+    score: int,
+    target_url: str,
+    host: str,
+    scheme: str,
+    reasons: list[str],
+    what_detected: str,
+    why_status: str,
+    user_impact: str,
+    recommendation: str,
+    beh_summary: str,
+) -> str:
+    mod_name = _module_context_label(content_type)
+    signals_block = (
+        "\n".join(f"- {r}" for r in reasons)
+        if reasons
+        else f"- Clean URL/content inspection; observed behaviour: {beh_summary}."
+    )
+
+    if tier == "SAFE":
+        scenario_heading = "Incident & Safety Assessment"
+        scenario_body = (
+            f"In {mod_name}, '{host or target_url or content_type}' scored {score}/100 (SAFE) based on its observed "
+            f"URL structure, keywords, and live behaviour ({beh_summary}) without threat-feed hits or risky traps. "
+            f"In real-world cyber incidents, attackers sometimes buy lookalike domains or run fake ads impersonating well-known "
+            f"brands, so checking the exact domain spelling before entering passwords, OTPs, or payment details is always good practice."
+        )
+    elif tier == "SUSPICIOUS":
+        scenario_heading = "Incident & Risk Scenario"
+        scenario_body = (
+            f"In {mod_name}, this input scored {score}/100 (SUSPICIOUS) due to specific behaviour or keyword signals "
+            f"observed during scanning. In real-world incidents, similar patterns are used to mask final destinations via "
+            f"redirects/parameters, track clicks, or steer users toward unverified prompts or offers."
+        )
+    else:
+        scenario_heading = "Incident & Threat Scenario"
+        scenario_body = (
+            f"In {mod_name}, this input scored {score}/100 (HIGH RISK) because high-severity behaviour, keyword, or "
+            f"threat-intel indicators were detected. In real-world incidents, attackers use these patterns for credential phishing "
+            f"(fake login, bank, or KYC pages), UPI/financial scams, urgent lures, or deceptive/harmful file delivery."
+        )
+
+    return (
+        f"{mod_name} — Detailed Scan Report ({tier} | Risk Score: {score}/100)\n\n"
+        f"1. What Our Scan Found:\n{what_detected}\n\n"
+        f"2. Why It Received This Verdict:\n{why_status}\n\n"
+        f"3. Observed Behaviour, Keywords & Scan Signals:\n{signals_block}\n\n"
+        f"4. {scenario_heading}:\n{scenario_body}\n\n"
+        f"5. Potential Impact on You:\n{user_impact}\n\n"
+        f"6. Recommended Action:\n{recommendation}"
+    )
+
+
+def _evaluate_score_and_reasons(
+    content_type: str, text_data: str, intel: dict
+) -> tuple[int, list[str], str, str, str, str, str, str]:
+    is_qr = _normalize_module_key(content_type) == "qr"
+    data = intel or {}
+    report = data if ("behaviour" in data or "heuristics" in data or "google_safe_browsing" in data) else next(
+        iter(data.get("embedded_urls_intel") or []), {}
+    )
+
+    gsb = report.get("google_safe_browsing") or {}
+    vt = report.get("virustotal") or {}
+    uh = report.get("urlhaus_threat_feed") or {}
+    heur = report.get("heuristics") or {}
+    beh = report.get("behaviour") or {}
+
+    target_url = _extract_first_url(text_data) or (beh.get("final_url") or "")
+    parsed = urllib.parse.urlparse(target_url) if target_url else None
+    host = ((parsed.hostname if parsed else "") or heur.get("domain") or "").lower().strip()
+    scheme = ((parsed.scheme if parsed else "") or (heur.get("protocol") or "https")).upper()
+    beh_summary = _summarize_behaviour(beh, scheme)
+
+    score = _base_clean_score(text_data or content_type, host)
+    if is_qr:
+        score += 12
+
+    reasons: list[str] = []
+    intel_notes: list[str] = []
+
+    if gsb.get("is_dangerous"):
+        score += 55
+        reasons.append(f"Flagged by Google Safe Browsing ({gsb.get('threat_type') or 'threat'})")
+
+    vt_mal = int(vt.get("malicious") or 0)
+    vt_sus = int(vt.get("suspicious") or 0)
+    if vt_mal >= 3:
+        score += 50
+        reasons.append(f"{vt_mal} security vendors flagged URL as malicious")
+    elif vt_mal >= 1:
+        score += 34
+        reasons.append(f"{vt_mal} security vendor(s) flagged URL as malicious")
+    if vt_sus >= 3:
+        score += 12
+        intel_notes.append(f"{vt_sus} vendors marked suspicious")
+
+    if uh.get("listed"):
+        score += 52
+        reasons.append(f"Listed in active malware feed ({uh.get('threat') or 'URLhaus'})")
+
+    trick_score, trick_reasons = _detect_hidden_or_tricky_payloads(target_url, text_data or "")
+    if trick_score > 0:
+        score += trick_score
+        reasons.extend(trick_reasons)
+
+    pat_score, pat_reasons = _detect_abnormal_url_patterns(target_url, is_qr=is_qr)
+    if pat_score > 0:
+        score += pat_score
+        reasons.extend(pat_reasons)
+
+    dom_age = heur.get("domain_age") or {}
+    if dom_age.get("checked") and dom_age.get("is_newly_registered"):
+        score += 20
+        reasons.append(f"Newly registered domain ({dom_age.get('age_days')} days old)")
+
+    redirs = int(beh.get("redirect_count") or 0)
+    if redirs >= 3:
+        score += 18
+        reasons.append(f"Redirect chain ({redirs} hops)")
+    elif redirs >= 1 and beh.get("cross_domain_redirect"):
+        score += 16
+        reasons.append("Cross-domain redirect observed")
+
+    if beh.get("hidden_iframes", 0) >= 2:
+        score += 18
+        reasons.append(f"Multiple hidden iframes detected ({beh.get('hidden_iframes')})")
+
+    if beh.get("external_form_actions"):
+        score += 26
+        reasons.append("Page form submits data to an external domain")
+
+    if beh.get("has_password_field") and (pat_score > 0 or trick_score > 0 or beh.get("external_form_actions")):
+        score += 18
+        reasons.append("Password/login input combined with risky URL/redirect/form behaviour")
+
+    page_urg = beh.get("urgency_keywords_found") or []
+    if len(page_urg) >= 1 and (is_qr or pat_score > 0 or trick_score > 0 or beh.get("has_credential_inputs")):
+        score += 20
+        reasons.append(f"Urgency/scam keywords ({', '.join(page_urg[:4])})")
+
+    blob = f"{text_data or ''} {beh.get('text_snippet') or ''}".lower()
+    if "upi://" in blob:
+        score += 32
+        reasons.append("UPI payment URI detected—verify recipient, UPI ID, and amount")
+
+    apk_hits = [tok for tok in APK_CHEAT_TOKENS if tok in blob]
+    if apk_hits:
+        score += 34
+        reasons.append(f"Unofficial APK/cheat/mod lure keywords ({', '.join(apk_hits[:3])})")
+
+    scam_hits = [tok for tok in SCAM_LURE_TOKENS if tok in blob]
+    if scam_hits:
+        score += 32 if is_qr else 26
+        reasons.append(f"Scam/social-engineering lure keywords ({', '.join(scam_hits[:3])})")
+
+    if is_qr:
+        if "stylized / undecoded payload" in (content_type or "").lower():
+            score += 36
+            reasons.append("Stylized/logo QR could not be decoded reliably—high blind-scan risk")
+        if target_url and scheme == "HTTP":
+            score += 18
+            reasons.append("QR link uses unencrypted HTTP")
+        if re.search(r"(insta|instagram|login|verify|reward|gift|bonus|free|offer|claim|pay|upi)", blob):
+            score += 24
+            reasons.append("QR payload/context contains high-attention lure or action keywords")
+
+    email_src = data.get("source_email_forensics") or {}
+    if email_src.get("status") == "checked":
+        if email_src.get("is_disposable"):
+            score += 42
+            reasons.append("Disposable/temporary sender email")
+        if email_src.get("is_punycode"):
+            score += 36
+            reasons.append("Punycode sender domain")
+        if email_src.get("free_provider_impersonation"):
+            score += 32
+            reasons.append("Free email provider impersonating brand/official sender")
+        if email_src.get("brand_mismatch_in_domain"):
+            score += 30
+            reasons.append("Brand spoofing in sender domain")
+        if email_src.get("risky_tld"):
+            score += 20
+            reasons.append("High-risk TLD in sender domain")
+        e_dns = email_src.get("dns") or {}
+        if e_dns and not e_dns.get("has_mx"):
+            score += 22
+            reasons.append("Sender domain has no MX record")
+
+    clamped = max(0, min(96, int(score)))
+    tier = get_tier(clamped)
+    if tier == "SAFE" and clamped > 30:
+        clamped = _base_clean_score(target_url or text_data or content_type, host)
+        tier = get_tier(clamped)
+
+    if tier != "SAFE" and reasons:
+        sig_seed = f"{content_type}|{text_data}|{len(reasons)}|{clamped}".encode("utf-8", errors="ignore")
+        fine_delta = (int(hashlib.sha256(sig_seed).hexdigest()[:4], 16) % 15) - 7
+        floor_val = 31 if tier == "SUSPICIOUS" else 61
+        clamped = max(floor_val, min(96, int(clamped + fine_delta)))
+        tier = get_tier(clamped)
+
+    what_d, why_s, impact_s, ev_s, rec_s, final_reasons = _build_verdict_report(
+        content_type, tier, clamped, target_url, host, scheme, reasons, text_data, intel_notes, beh_summary
+    )
+    return clamped, final_reasons, what_d, why_s, impact_s, ev_s, rec_s, beh_summary
+
+
+def _prune_cache() -> None:
+    now = time.monotonic()
+    expired = [k for k, (ts, _) in RESULT_CACHE.items() if (now - ts) > CACHE_TTL_SECONDS]
+    for k in expired:
+        RESULT_CACHE.pop(k, None)
+    if len(RESULT_CACHE) > MAX_CACHE_ITEMS:
+        oldest = sorted(RESULT_CACHE.items(), key=lambda item: item[1][0])[: len(RESULT_CACHE) - MAX_CACHE_ITEMS]
+        for k, _ in oldest:
+            RESULT_CACHE.pop(k, None)
+
+
+def analyze_threat(
+    content_type: str,
+    text_data: str = "",
+    image_bytes: bytes | None = None,
+    extra_intel: dict | None = None,
+) -> dict:
+    start_ts = time.monotonic()
+    _prune_cache()
+
+    img_hash = hashlib.sha256(image_bytes).hexdigest()[:16] if image_bytes else "noimg"
+    intel_key = hashlib.sha256(repr(extra_intel or {}).encode("utf-8", errors="ignore")).hexdigest()[:16]
+    cache_key = f"{CACHE_SCHEMA_VERSION}|{content_type}|{(text_data or '')[:300]}|{img_hash}|{intel_key}"
+
+    cached = RESULT_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) <= CACHE_TTL_SECONDS:
+        return dict(cached[1])
+
+    risk_score, reasons, what_detected, why_status, user_impact, technical_evidence, recommendation, beh_summary = (
+        _evaluate_score_and_reasons(content_type, text_data or "", extra_intel or {})
+    )
+    tier = get_tier(risk_score)
+
+    parsed = urllib.parse.urlparse(_extract_first_url(text_data or ""))
+    host = (parsed.hostname or "").lower().strip()
+    scheme = (parsed.scheme or "https").upper()
+
+    detailed_explanation = _build_detailed_fallback_explanation(
+        content_type=content_type,
+        tier=tier,
+        score=risk_score,
+        target_url=_extract_first_url(text_data or ""),
+        host=host,
+        scheme=scheme,
+        reasons=reasons,
+        what_detected=what_detected,
+        why_status=why_status,
+        user_impact=user_impact,
+        recommendation=recommendation,
+        beh_summary=beh_summary,
+    )
+
+    if (time.monotonic() - start_ts) < (MAX_PIPELINE_SECONDS - 2.0):
+        mod_name = _module_context_label(content_type)
+        focus_guide = _module_focus_guide(content_type)
+        signals_text = "; ".join(reasons) if reasons else f"No active threat signals; {beh_summary}"
+
+        detail_prompt = (
+            f"You are ScamSense AI, a cybersecurity analyst explaining scan results in clear, everyday, "
+            f"easy-to-understand language for {mod_name}.\n"
+            f"Module: {mod_name} (content_type='{content_type}')\n"
+            f"Module Focus: {focus_guide}\n"
+            f"Verdict: {tier} | Risk Score: {risk_score}/100\n"
+            f"Submitted Input: {(text_data or '')[:500]}\n"
+            f"Observed Behaviour & Signals: {signals_text}\n"
+            f"Base Assessment: {what_detected} {why_status}\n\n"
+            f"Write a thorough, well-structured, incident-based explanation (around 180-280 words) that strictly "
+            f"matches the {tier} verdict without contradicting it. Use clear plain-text headings:\n"
+            f"1. What Our Scan Found\n"
+            f"2. Incident & Threat Context\n"
+            f"3. How It Affects You & What to Do Next"
+        )
+        ai_out = _call_gemini_safe(detail_prompt, image_bytes=image_bytes)
+        if ai_out and len(ai_out.strip()) >= 120:
+            detailed_explanation = ai_out.strip()
+
+    short_summary = f"[{_module_context_label(content_type)}] {tier} ({risk_score}/100): {why_status}"
+
+    result = {
+        "content_type": content_type,
+        "risk_score": risk_score,
+        "risk_tier": tier,
+        "verdict": tier,
+        "what_detected": what_detected,
+        "why_status": why_status,
+        "user_impact": user_impact,
+        "technical_evidence": technical_evidence,
+        "recommendation": recommendation,
+        "why_suspicious": detailed_explanation if tier == "SUSPICIOUS" else "",
+        "why_high_risk": detailed_explanation if tier == "HIGH RISK" else "",
+        "why_safe": detailed_explanation if tier == "SAFE" else "",
+        "how_it_affects_user": user_impact,
+        "recommended_action": recommendation,
+        "explanation": detailed_explanation,
+        "detailed_explanation": detailed_explanation,
+        "reasons": reasons,
+        "summary": short_summary,
+    }
+
+    RESULT_CACHE[cache_key] = (time.monotonic(), dict(result))
+    return result
