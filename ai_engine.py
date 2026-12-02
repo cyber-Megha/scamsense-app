@@ -21,7 +21,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v32_scamsense_qr_image_balanced"
+CACHE_SCHEMA_VERSION = "v34_scamsense_safe_google_qr_fixed"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -139,7 +139,7 @@ REDIRECT_PARAM_NAMES = {
     "return", "return_url", "dest", "destination", "target", "goto", "link", "continue", "to"
 }
 
-IMAGE_HIGH_RISK_KEYWORDS = (
+IMAGE_MALICIOUS_TEXT_PATTERNS = (
     "exploit", "infection", "csrf", "xss", "sql injection", "sqli", "rce",
     "exfiltrated", "exfiltration", "payload", "injected", "bypassed",
     "token missing", "vulnerable", "vulnerability", "captured username",
@@ -147,7 +147,11 @@ IMAGE_HIGH_RISK_KEYWORDS = (
     "ransomware", "backdoor", "shell", "hacked", "breach", "unauthorized",
     "request forgery", "anti-csrf", "not secure", "enter otp", "share otp",
     "upi pin", "cvv", "kyc expired", "update kyc", "lottery winner",
-    "claim your prize", "you have won", "phishing"
+    "claim your prize", "you have won", "phishing", "scam",
+    "<script", "javascript:", "eval(", "base64_decode", "exec(", "system(",
+    "popen(", "subprocess", "curl ", "wget ", "nc -", "netcat", "powershell",
+    "invoke-expression", "cmd.exe", "chmod +x", "/etc/passwd", "drop table",
+    "union select", "or 1=1", "document.cookie", "onerror=", "onload="
 )
 
 
@@ -278,11 +282,11 @@ def _module_focus_guide(content_type: str) -> str:
     key = _normalize_module_key(content_type)
     guides = {
         "url": "Inspect URL structure, HTTPS/protocol, path/query parameters, redirects, URL shorteners, PhishTank/VirusTotal/SafeBrowsing intelligence, live page behaviour, and phishing/malware keywords.",
-        "qr": "Inspect decoded QR/UPI payload, stylized/logo/dot QR patterns, destination domain/VPA, payment/redirect traps, and visual context while keeping normal safe QR codes SAFE.",
+        "qr": "Inspect decoded QR/UPI payload, stylized/logo QR patterns, destination domain/VPA, payment/redirect traps, and visual context while keeping normal safe QR codes SAFE.",
         "email": "Inspect sender authenticity, subdomain/domain anomalies, lookalike/impersonation domains, urgent/phishing keywords, embedded links, and behaviour.",
         "message": "Inspect SMS/chat urgency, prize/KYC/OTP/UPI lures, suspicious links, and sender/impersonation tactics.",
         "document": "Inspect document content, embedded links or lures, data-exposure risks, and social engineering cues.",
-        "image": "Inspect visible text, malicious/phishing links in text/screenshots, scam/credential/fake-alert/exploit screens, or harmful visual content while keeping normal everyday/person photos SAFE.",
+        "image": "Read and analyze all visible text, code, commands, exploit/attack outputs, credential leaks, scam prompts, and links inside the image while keeping normal everyday/person photos SAFE.",
     }
     return guides.get(key, "Inspect observed threat indicators, context, user impact, and safe action steps.")
 
@@ -502,7 +506,7 @@ def _extract_image_text_local(image_bytes: bytes | None) -> str:
                         seen_lines.add(key)
                         chunks.append(clean_line)
 
-        return "\n".join(chunks)[:1500].strip()
+        return "\n".join(chunks)[:1800].strip()
     except Exception:
         return ""
 
@@ -523,25 +527,24 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
         u_score, u_reasons = _detect_abnormal_url_patterns(full_u, is_qr=False)
         t_score, t_reasons = _detect_hidden_or_tricky_payloads(full_u, combined_txt)
         if u_score > 0 or t_score > 0:
-            score_add += max(66, u_score + t_score)
-            findings.append(f"Malicious/suspicious link in image/input: '{u}'")
+            score_add += max(68, u_score + t_score)
+            findings.append(f"Suspicious/malicious link in image text: '{u}'")
             findings.extend((u_reasons + t_reasons)[:2])
 
     if image_bytes and gemini_client:
         vision_prompt = (
-            "You are ScamSense AI's Image & Visual Threat Analyzer. Inspect this image carefully.\n"
+            "You are ScamSense AI's Image Text & Code Threat Analyzer. Read ALL text, code, commands, logs, or URLs inside this image and analyze whether the text/code is risky or malicious.\n"
             "Return ONLY a valid JSON object (no markdown fences) with these exact keys:\n"
             "{\n"
             '  "is_normal_everyday_or_person_photo": boolean,\n'
-            '  "has_malicious_or_phishing_link_text": boolean,\n'
-            '  "has_scam_or_harmful_screenshot_or_visual": boolean,\n'
+            '  "has_malicious_or_risky_text_or_code": boolean,\n'
             '  "risk_level": "SAFE" | "SUSPICIOUS" | "HIGH RISK",\n'
-            '  "extracted_text": "all visible text or URLs in the image (up to 500 chars)",\n'
-            '  "reason": "concise factual explanation in one sentence"\n'
+            '  "extracted_text": "exact text, code, commands, or URLs read from the image (up to 700 chars)",\n'
+            '  "reason": "concise factual explanation based on the text/code read in the image"\n'
             "}\n"
             "Rules:\n"
-            "- Normal photos of people, selfies, portraits, nature, food, pets, or clean everyday scenes with NO scam/phishing/exploit/harmful content MUST be SAFE.\n"
-            "- Any screenshot or image showing exploit/attack/CSRF/malware/credential-leaks, malicious/phishing/HTTP/suspicious URLs or links, fake login/OTP/KYC/bank/prize/payment scam prompts, or harmful/deceptive visuals MUST be HIGH RISK or SUSPICIOUS."
+            "- Read and analyze the text/code in the image directly. If the image shows malicious/exploit/attack code, suspicious scripts/commands, credential/token/cookie capture, phishing/scam lures, fake alerts, or risky URLs/HTTP links, set has_malicious_or_risky_text_or_code to true and risk_level to HIGH RISK or SUSPICIOUS.\n"
+            "- If the image is a normal everyday/person photo or clean harmless image with no risky text/code/links, set is_normal_everyday_or_person_photo to true and risk_level to SAFE."
         )
         raw_vis = _call_gemini_safe(vision_prompt, image_bytes=image_bytes)
         if raw_vis:
@@ -556,8 +559,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                     vis_reason = str(data_vis.get("reason") or "").strip()
                     vis_level = str(data_vis.get("risk_level") or "SAFE").strip().upper()
                     is_normal_photo = bool(data_vis.get("is_normal_everyday_or_person_photo"))
-                    has_link_txt = bool(data_vis.get("has_malicious_or_phishing_link_text"))
-                    has_harm_vis = bool(data_vis.get("has_scam_or_harmful_screenshot_or_visual"))
+                    has_risky_txt = bool(data_vis.get("has_malicious_or_risky_text_or_code"))
 
                     if vis_ocr:
                         vis_urls = re.findall(
@@ -569,33 +571,30 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                             full_vu = vu if vu.lower().startswith("http") else "https://" + vu
                             us, ur = _detect_abnormal_url_patterns(full_vu, is_qr=False)
                             if us > 0 or vu.lower().startswith("http://"):
-                                score_add += max(66, us)
-                                findings.append(f"URL in image flagged: '{vu}'")
+                                score_add += max(68, us)
+                                findings.append(f"URL in image text flagged: '{vu}'")
                                 findings.extend(ur[:2])
 
                     if not is_normal_photo:
-                        if has_link_txt:
-                            score_add += 66
-                            findings.append(vis_reason or "Malicious or suspicious link text detected in image")
-                        elif has_harm_vis or vis_level == "HIGH RISK":
-                            score_add += 74
-                            findings.append(vis_reason or "Harmful, exploit, or scam screenshot/visual detected in image")
+                        if has_risky_txt or vis_level == "HIGH RISK":
+                            score_add += 76
+                            findings.append(vis_reason or "Malicious or risky text/code detected inside image")
                         elif vis_level == "SUSPICIOUS":
-                            score_add += 42
-                            findings.append(vis_reason or "Suspicious visual or text indicators detected in image")
+                            score_add += 45
+                            findings.append(vis_reason or "Suspicious text/code pattern detected inside image")
                 except Exception:
                     pass
 
     scan_blob = f"{combined_txt}\n{ocr_text}".lower()
     if scan_blob.strip():
-        kw_hits = [k for k in IMAGE_HIGH_RISK_KEYWORDS if k in scan_blob]
-        if kw_hits:
-            score_add += 74
-            findings.append(f"Threat/exploit/scam indicators in image text: {', '.join(kw_hits[:4])}")
+        pat_hits = [p for p in IMAGE_MALICIOUS_TEXT_PATTERNS if p in scan_blob]
+        if pat_hits:
+            score_add += 76
+            findings.append(f"Risky/malicious text or code in image: {', '.join(pat_hits[:4])}")
 
-        if re.search(r"\b(username|password|passwd|pwd|otp|pin|cvv)\s*[:=]", scan_blob):
-            score_add += 66
-            findings.append("Sensitive credential or authentication secret pattern detected in image text")
+        if re.search(r"\b(username|password|passwd|pwd|otp|pin|cvv|token|cookie|session)\s*[:=]", scan_blob):
+            score_add += 68
+            findings.append("Sensitive credential, token, or session value found in image text")
 
         blob_urls = re.findall(
             r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?)",
@@ -606,8 +605,8 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
             full_bu = bu if bu.lower().startswith("http") else "https://" + bu
             bs, br = _detect_abnormal_url_patterns(full_bu, is_qr=False)
             if bs > 0 or bu.lower().startswith("http://"):
-                score_add += max(66, bs)
-                findings.append(f"Suspicious/unencrypted URL detected in image: '{bu}'")
+                score_add += max(68, bs)
+                findings.append(f"Suspicious/unencrypted link in image text: '{bu}'")
                 findings.extend(br[:2])
 
     return score_add, findings, ocr_text
@@ -1102,15 +1101,17 @@ def _evaluate_score_and_reasons(
             "stylized / undecoded payload" in ct_low
             or "stylized" in txt_low
             or "logo" in txt_low
-            or "dot" in txt_low
         )
-        if has_stylized_qr_signal and pat_score == 0 and feed_score == 0 and not scam_hits:
+        if has_stylized_qr_signal and pat_score == 0 and feed_score == 0 and not scam_hits and not is_legit_host:
             score = max(score, 34)
             score = min(score, 52)
-            reasons.append("Stylized/logo/dot QR pattern detected—verify destination before opening")
+            reasons.append("Stylized/logo QR pattern detected—verify destination before opening")
         if target_url and scheme == "HTTP" and not is_legit_host:
             score += 24
             reasons.append("QR link uses unencrypted HTTP")
+        if is_legit_host and pat_score == 0 and feed_score == 0 and trick_score == 0 and not scam_hits:
+            score = _base_clean_score(target_url or text_data or content_type, host)
+            reasons.clear()
 
     email_src = data.get("source_email_forensics") or {}
     if email_src.get("status") == "checked":
@@ -1134,6 +1135,9 @@ def _evaluate_score_and_reasons(
         if e_dns and e_dns.get("checked") and not e_dns.get("has_mx") and not is_legit_em:
             score += 22
             reasons.append("Sender domain has no MX record")
+
+    if (is_image or image_bytes) and reasons:
+        score = max(score, 68)
 
     clamped = max(0, min(96, int(score)))
     tier = get_tier(clamped)
@@ -1211,7 +1215,7 @@ def analyze_threat(
         mod_name = _module_context_label(content_type)
         focus_guide = _module_focus_guide(content_type)
         signals_text = "; ".join(reasons) if reasons else f"No active threat signals; {beh_summary}"
-        combined_input = f"{(text_data or '')[:400]} {ocr_text[:200]}".strip()
+        combined_input = f"{(text_data or '')[:400]} {ocr_text[:300]}".strip()
 
         detail_prompt = (
             f"You are ScamSense AI, a cybersecurity analyst explaining scan results in clear, everyday, "
