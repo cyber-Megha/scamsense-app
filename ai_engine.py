@@ -1099,9 +1099,29 @@ def _evaluate_score_and_reasons(
         reasons.append(f"Unofficial APK/cheat/mod lure keywords ({', '.join(apk_hits[:3])})")
 
     scam_hits = [tok for tok in SCAM_LURE_TOKENS if tok in blob]
-    if scam_hits and not is_legit_host:
-        score += 24 if is_qr else (18 if is_email else 26)
-        reasons.append(f"Scam/social-engineering lure keywords ({', '.join(scam_hits[:3])})")
+    doc_lure_phrases = [
+        "processing fee",
+        "bank otp",
+        "share your",
+        "otp",
+        "aadhaar",
+        "aadhar",
+        "won",
+        "lottery",
+        "prize",
+        "claim immediately",
+    ]
+    doc_hits = [tok for tok in doc_lure_phrases if tok in blob]
+
+    if (scam_hits or len(doc_hits) >= 2) and not is_legit_host:
+        base_boost = 24 if is_qr else (18 if is_email else 26)
+        if len(doc_hits) >= 3:
+            base_boost += 24
+        elif len(doc_hits) == 2:
+            base_boost += 14
+        score += base_boost
+        matched_labels = list(dict.fromkeys((scam_hits + doc_hits)))[:3]
+        reasons.append(f"Scam/social-engineering lure signals ({', '.join(matched_labels)})")
 
     if is_qr:
         ct_low = (content_type or "").lower()
@@ -1166,8 +1186,6 @@ def _evaluate_score_and_reasons(
         content_type, tier, clamped, target_url, host, scheme, reasons, enriched_text, intel_notes, beh_summary
     )
     return clamped, final_reasons, what_d, why_s, impact_s, ev_s, rec_s, beh_summary, ocr_text
-
-
 def _prune_cache() -> None:
     now = time.monotonic()
     expired = [k for k, (ts, _) in RESULT_CACHE.items() if (now - ts) > CACHE_TTL_SECONDS]
