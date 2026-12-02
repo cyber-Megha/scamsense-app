@@ -21,7 +21,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v31_scamsense_image_deploy_ready"
+CACHE_SCHEMA_VERSION = "v30_scamsense_qr_logo_restored"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -524,7 +524,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
         u_score, u_reasons = _detect_abnormal_url_patterns(full_u, is_qr=False)
         t_score, t_reasons = _detect_hidden_or_tricky_payloads(full_u, combined_txt)
         if u_score > 0 or t_score > 0:
-            score_add += max(68, u_score + t_score)
+            score_add += max(45, u_score + t_score)
             findings.append(f"Malicious/suspicious link in image/input: '{u}'")
             findings.extend((u_reasons + t_reasons)[:2])
 
@@ -569,19 +569,19 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                         for vu in vis_urls[:3]:
                             full_vu = vu if vu.lower().startswith("http") else "https://" + vu
                             us, ur = _detect_abnormal_url_patterns(full_vu, is_qr=False)
-                            if us > 0 or vu.lower().startswith("http://"):
-                                score_add += max(68, us)
+                            if us > 0:
+                                score_add += max(50, us)
                                 findings.append(f"URL in image flagged: '{vu}'")
                                 findings.extend(ur[:2])
 
                     if has_link_txt:
-                        score_add += 68
+                        score_add += 55
                         findings.append(vis_reason or "Malicious or suspicious link text detected in image")
                     elif has_harm_vis or vis_level == "HIGH RISK":
-                        score_add += 78
+                        score_add += 75
                         findings.append(vis_reason or "Harmful, exploit, or scam screenshot/visual detected in image")
                     elif vis_level == "SUSPICIOUS" and not is_normal_photo:
-                        score_add += 48
+                        score_add += 45
                         findings.append(vis_reason or "Suspicious visual or text indicators detected in image")
                 except Exception:
                     pass
@@ -590,11 +590,11 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
     if scan_blob.strip():
         kw_hits = [k for k in IMAGE_THREAT_KEYWORDS if k in scan_blob]
         if kw_hits:
-            score_add += 78
+            score_add += 75
             findings.append(f"Threat/exploit/scam indicators in image text: {', '.join(kw_hits[:4])}")
 
         if re.search(r"\b(username|password|passwd|pwd|otp|pin|cvv|token|cookie|session)\s*[:=]", scan_blob):
-            score_add += 68
+            score_add += 45
             findings.append("Sensitive credential, token, or session data pattern detected in image text")
 
         blob_urls = re.findall(
@@ -606,7 +606,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
             full_bu = bu if bu.lower().startswith("http") else "https://" + bu
             bs, br = _detect_abnormal_url_patterns(full_bu, is_qr=False)
             if bs > 0 or bu.lower().startswith("http://"):
-                score_add += max(68, bs)
+                score_add += max(50, bs)
                 findings.append(f"Suspicious/unencrypted URL detected in image: '{bu}'")
                 findings.extend(br[:2])
 
@@ -1129,9 +1129,6 @@ def _evaluate_score_and_reasons(
         if e_dns and e_dns.get("checked") and not e_dns.get("has_mx") and not is_legit_em:
             score += 22
             reasons.append("Sender domain has no MX record")
-
-    if (is_image or image_bytes) and reasons:
-        score = max(score, 68)
 
     clamped = max(0, min(96, int(score)))
     tier = get_tier(clamped)
