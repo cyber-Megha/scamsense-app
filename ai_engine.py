@@ -531,6 +531,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
             findings.append(f"Suspicious/malicious link in image text: '{u}'")
             findings.extend((u_reasons + t_reasons)[:2])
 
+    raw_vis = None
     if image_bytes and gemini_client:
         vision_prompt = (
             "You are ScamSense AI's Image Text & Code Threat Analyzer. Read ALL visible text, code, scripts, terminal commands, logs, or URLs inside this image and decide if the content is SAFE, SUSPICIOUS, or HIGH RISK.\n"
@@ -586,6 +587,10 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                         score_add += 72
                         findings.append("Risky/malicious content detected in image analysis")
 
+    print("[IMG_DEBUG] gemini_client:", bool(gemini_client), "| image_bytes:", len(image_bytes) if image_bytes else 0)
+    print("[IMG_DEBUG] raw_vis:", repr(raw_vis[:300]) if raw_vis else None)
+    print("[IMG_DEBUG] ocr_text:", repr(ocr_text[:300]))
+
     scan_blob = f"{combined_txt}\n{ocr_text}".lower()
     if scan_blob.strip():
         pat_hits = [p for p in IMAGE_MALICIOUS_TEXT_PATTERNS if p in scan_blob]
@@ -611,7 +616,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                 findings.extend(br[:2])
 
     return score_add, findings, ocr_text
-
+    
 def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[int, list[str]]:
     score_add = 0
     findings: list[str] = []
