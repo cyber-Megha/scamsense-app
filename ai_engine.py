@@ -483,7 +483,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
         u_score, u_reasons = _detect_abnormal_url_patterns(full_u, is_qr=False)
         t_score, t_reasons = _detect_hidden_or_tricky_payloads(full_u, combined_txt)
         if u_score > 0 or t_score > 0:
-            score_add += max(40, u_score + t_score)
+            score_add += max(42, u_score + t_score)
             findings.append(f"Malicious/suspicious link in image/input: '{u}'")
             findings.extend((u_reasons + t_reasons)[:2])
 
@@ -527,18 +527,18 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                             full_vu = vu if vu.lower().startswith("http") else "https://" + vu
                             us, ur = _detect_abnormal_url_patterns(full_vu, is_qr=False)
                             if us > 0:
-                                score_add += max(45, us)
+                                score_add += max(48, us)
                                 findings.append(f"URL in image flagged: '{vu}'")
                                 findings.extend(ur[:2])
 
                     if has_link_txt:
-                        score_add += 50
+                        score_add += 55
                         findings.append(vis_reason or "Malicious or suspicious link text detected in image")
                     elif has_harm_vis or vis_level == "HIGH RISK":
-                        score_add += 65
+                        score_add += 70
                         findings.append(vis_reason or "Harmful, exploit, or scam screenshot/visual detected in image")
                     elif vis_level == "SUSPICIOUS" and not is_normal_photo:
-                        score_add += 40
+                        score_add += 45
                         findings.append(vis_reason or "Suspicious visual or text indicators detected in image")
                 except Exception:
                     pass
@@ -547,7 +547,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
     if scan_blob.strip():
         kw_hits = [k for k in IMAGE_THREAT_KEYWORDS if k in scan_blob]
         if kw_hits:
-            score_add += 60
+            score_add += 65
             findings.append(f"Threat/exploit/scam indicators in image text: {', '.join(kw_hits[:4])}")
 
         blob_urls = re.findall(
@@ -559,12 +559,11 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
             full_bu = bu if bu.lower().startswith("http") else "https://" + bu
             bs, br = _detect_abnormal_url_patterns(full_bu, is_qr=False)
             if bs > 0:
-                score_add += max(42, bs)
+                score_add += max(45, bs)
                 findings.append(f"Suspicious/unencrypted URL detected in image: '{bu}'")
                 findings.extend(br[:2])
 
     return score_add, findings, ocr_text
-
 
 def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[int, list[str]]:
     score_add = 0
