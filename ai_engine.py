@@ -21,12 +21,11 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v34_scamsense_safe_google_qr_fixed"
+CACHE_SCHEMA_VERSION = "v35_scamsense_img_fix"
 
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
 ]
 
 TRUSTED_EMAIL_PROVIDERS = {
