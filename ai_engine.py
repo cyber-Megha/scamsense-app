@@ -20,7 +20,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v27_scamsense_full_phishing_keywords"
+CACHE_SCHEMA_VERSION = "v28_scamsense_unified_email_and_url"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -42,7 +42,8 @@ KNOWN_LEGIT_ROOT_DOMAINS = {
     "x.com", "twitter.com", "netflix.com", "spotify.com", "adobe.com",
     "zoom.us", "slack.com", "atlassian.com", "cloudflare.com", "aws.amazon.com",
     "sbi.co.in", "hdfcbank.com", "icicibank.com", "axisbank.com", "npci.org.in",
-    "nic.in", "gov.in", "indiapost.gov.in", "irctc.co.in"
+    "nic.in", "gov.in", "indiapost.gov.in", "irctc.co.in", "wikipedia.org",
+    "stackoverflow.com", "python.org", "mozilla.org"
 }
 
 NORMAL_SUBDOMAIN_LABELS = {
@@ -90,7 +91,9 @@ SCAM_PHISHING_PATH_TOKENS = (
     "consulta", "login", "log-in", "signin", "sign-in", "verify", "verification",
     "kyc", "kyc-update", "update-kyc", "premio", "ganhe", "resgate", "fatura",
     "wallet", "wallet-connect", "claim", "claim-reward", "reward", "bonus",
-    "gift", "prize", "refund", "security", "reset", "confirm", "update"
+    "gift", "prize", "refund", "security", "reset", "confirm", "update",
+    "phish", "phishing", "malware", "exploit", "hack", "stealer", "scam",
+    "free-money", "free-robux", "free-spin", "bank-login", "webscr"
 )
 
 HIGH_RISK_PHISHING_KEYWORDS = (
@@ -590,20 +593,21 @@ def _detect_abnormal_url_patterns(target_url: str, is_qr: bool = False) -> tuple
 
     matched_free = next((suf for suf in FREE_HOST_OR_TUNNEL_SUFFIXES if host.endswith(suf)), None)
     if matched_free and not is_legit:
-        score_add += 24
+        # Free/app hosts are only mildly suspicious on their own unless paired with lure/path/behaviour signals
+        score_add += 12
         findings.append(f"Hosted on free/app/tunnel subdomain ('{matched_free}')")
 
     if root_dom in SHORTENER_DOMAINS or host in SHORTENER_DOMAINS:
-        score_add += 26
+        score_add += 28
         findings.append(f"URL shortener ('{host}') hides the final target address")
 
     if scheme == "http" and not is_ip and not is_legit:
-        score_add += 14 if is_qr else 10
+        score_add += 16 if is_qr else 12
         findings.append("Uses unencrypted HTTP instead of HTTPS")
 
     sub_labels = parts[:-2] if len(parts) > 2 else []
     if len(sub_labels) >= 3 and not is_legit:
-        score_add += 14
+        score_add += 16
         findings.append(f"Deep subdomain chain ({len(sub_labels)} labels)")
 
     gib_labels = [lbl for lbl in (parts[:-1] if len(parts) >= 2 else parts) if _is_gibberish_label(lbl)]
@@ -612,12 +616,12 @@ def _detect_abnormal_url_patterns(target_url: str, is_qr: bool = False) -> tuple
         findings.append(f"High-entropy/randomized host label(s): {', '.join(gib_labels[:2])}")
 
     if host.count("-") >= 2 and not is_legit:
-        score_add += 16
+        score_add += 18
         findings.append("Hyphenated domain name often used in lookalike/phishing links")
 
     matched_lures = [tok for tok in SCAM_PHISHING_PATH_TOKENS if re.search(rf"(?:^|[/?&._-]){re.escape(tok)}(?:$|[/?&._-])", full_low)]
     if matched_lures and not is_legit:
-        score_add += 32 if is_qr else 26
+        score_add += 34 if is_qr else 28
         findings.append(f"High-risk/lure keywords in URL path or query ({', '.join(matched_lures[:3])})")
 
     if findings:
@@ -953,7 +957,7 @@ def _evaluate_score_and_reasons(
 
     scam_hits = [tok for tok in SCAM_LURE_TOKENS if tok in blob]
     if scam_hits and not _is_legitimate_org_domain(host):
-        score += 26 if is_qr else 16
+        score += 26 if is_qr else 18
         reasons.append(f"Scam/lure keywords ({', '.join(scam_hits[:3])})")
 
     if is_qr:
@@ -969,7 +973,9 @@ def _evaluate_score_and_reasons(
 
     clamped = max(0, min(96, int(score)))
     tier = get_tier(clamped)
-    if tier == "SAFE" and clamped > 30:
+
+    # Only fall back to clean score if zero threat signals were found at all
+    if tier == "SAFE" and clamped > 30 and not reasons:
         clamped = _base_clean_score(target_url or text_data or content_type, host)
         tier = get_tier(clamped)
 
