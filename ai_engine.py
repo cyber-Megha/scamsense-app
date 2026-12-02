@@ -20,7 +20,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v25_scamsense_legit_vs_phishing_email"
+CACHE_SCHEMA_VERSION = "v27_scamsense_full_phishing_keywords"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -94,23 +94,116 @@ SCAM_PHISHING_PATH_TOKENS = (
 )
 
 HIGH_RISK_PHISHING_KEYWORDS = (
-    "account suspended", "account will be suspended", "account blocked",
-    "account locked", "verify your account", "confirm your identity",
-    "urgent action required", "immediate action", "within 24 hours",
-    "within 48 hours", "enter otp", "share otp", "one time password",
-    "upi pin", "cvv", "atm pin", "reset password", "password expires",
-    "unusual sign-in", "unusual activity", "unauthorized login",
-    "kyc expired", "update kyc", "tax refund", "claim your prize",
-    "you have won", "lottery winner", "wire transfer", "gift card",
-    "payment overdue", "final notice", "legal action"
+    "account suspended",
+    "account will be suspended",
+    "account blocked",
+    "account locked",
+    "account terminated",
+    "account deactivated",
+    "verify your account",
+    "confirm your identity",
+    "identity verification",
+    "urgent action required",
+    "immediate action required",
+    "immediate action",
+    "within 24 hours",
+    "within 48 hours",
+    "within 12 hours",
+    "enter otp",
+    "share otp",
+    "send otp",
+    "one time password",
+    "upi pin",
+    "mpin",
+    "cvv",
+    "atm pin",
+    "debit card pin",
+    "credit card details",
+    "reset password",
+    "password expires",
+    "password expired",
+    "unusual sign-in",
+    "unusual sign in",
+    "unusual activity",
+    "unauthorized login",
+    "unauthorized access",
+    "suspicious activity",
+    "kyc expired",
+    "kyc pending",
+    "update kyc",
+    "complete kyc",
+    "tax refund",
+    "income tax refund",
+    "claim your prize",
+    "claim reward",
+    "you have won",
+    "you won",
+    "lottery winner",
+    "wire transfer",
+    "bank transfer",
+    "gift card",
+    "payment overdue",
+    "payment failed",
+    "billing failed",
+    "final notice",
+    "legal action",
+    "police notice",
+    "court notice",
+    "arrest warrant",
+    "customs duty",
+    "parcel held",
+    "package on hold",
 )
 
 MODERATE_LURE_KEYWORDS = (
-    "verify", "urgent", "suspended", "blocked", "locked", "password",
-    "otp", "pin", "invoice", "payment", "refund", "kyc", "prize",
-    "won", "winner", "bonus", "reward", "gift", "claim", "click here",
-    "confirm", "security alert", "update", "overdue", "bank", "wallet",
-    "change your weakness", "weakness to power", "unlock your", "limited time"
+    "verify",
+    "verification",
+    "urgent",
+    "urgently",
+    "suspended",
+    "blocked",
+    "locked",
+    "password",
+    "login",
+    "sign in",
+    "otp",
+    "pin",
+    "invoice",
+    "payment",
+    "refund",
+    "kyc",
+    "prize",
+    "won",
+    "winner",
+    "lottery",
+    "jackpot",
+    "bonus",
+    "reward",
+    "gift",
+    "cashback",
+    "claim",
+    "click here",
+    "confirm",
+    "security alert",
+    "alert",
+    "update",
+    "overdue",
+    "bank",
+    "wallet",
+    "upi",
+    "free followers",
+    "get followers",
+    "change your weakness",
+    "weakness to power",
+    "unlock your",
+    "don't miss",
+    "limited time",
+    "act now",
+    "exclusive offer",
+)
+
+SCAM_LURE_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys((*HIGH_RISK_PHISHING_KEYWORDS, *MODERATE_LURE_KEYWORDS))
 )
 
 BRAND_IMPERSONATION_NAMES = (
@@ -282,11 +375,10 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
     root_dom = _root_domain(domain_part)
     parts = [p for p in domain_part.split(".") if p]
 
-    # 1. Domain & Subdomain analysis
     sub_parts = parts[:-2] if len(parts) > 2 else []
     unusual_subdomains = [
         lbl for lbl in sub_parts
-        if lbl not in NORMAL_SUBDOMAIN_LABELS and (_is_gibberish_label(lbl) or "-" in lbl and len(lbl) > 12)
+        if lbl not in NORMAL_SUBDOMAIN_LABELS and (_is_gibberish_label(lbl) or ("-" in lbl and len(lbl) > 12))
     ]
 
     if not is_legit_org and not is_trusted_provider:
@@ -309,7 +401,6 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
             score_add += 14
             findings.append(f"Multi-level non-standard subdomain ('{domain_part}')")
 
-        # Brand impersonation or brand appearing as subdomain of a different root domain
         for brand in BRAND_IMPERSONATION_NAMES:
             if brand in domain_part and root_dom != f"{brand}.com" and not domain_part.endswith(f".{brand}.com"):
                 score_add += 32
@@ -320,7 +411,6 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
                 findings.append(f"Leetspeak/digit-modified brand domain ('{domain_part}')")
                 break
 
-        # Unusual sender local-part (hyphenated random tokens)
         local_tokens = [tok for tok in re.split(r"[^a-z0-9]+", local_part) if len(tok) >= 5]
         unusual_tokens = [tok for tok in local_tokens if _is_gibberish_label(tok)]
         if unusual_tokens:
@@ -330,13 +420,11 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
             score_add += 14
             findings.append(f"Hyphenated opaque sender handle ('{local_part}')")
 
-    # 2. Keywords & Social Engineering analysis (Subject + Body + Full Email text)
     full_low = raw_text.lower()
     high_kw_hits = [kw for kw in HIGH_RISK_PHISHING_KEYWORDS if kw in full_low]
     mod_kw_hits = [kw for kw in MODERATE_LURE_KEYWORDS if kw in full_low]
 
     if high_kw_hits:
-        # Legitimate orgs might occasionally say "invoice" or "security alert", so weight higher on non-legit domains
         kw_weight = 38 if (not is_legit_org and not is_trusted_provider) else 22
         score_add += kw_weight
         findings.append(f"High-risk phishing/urgency keywords: {', '.join(high_kw_hits[:3])}")
@@ -348,7 +436,6 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
         score_add += 18
         findings.append(f"Phishing/lure keyword detected: '{mod_kw_hits[0]}'")
 
-    # 3. Behaviour indicators inside email (links, attachments, urgency + links)
     urls_in_email = re.findall(r"https?://[^\s<>\"']+", raw_text, flags=re.IGNORECASE)
     if urls_in_email:
         for u in urls_in_email[:3]:
@@ -365,7 +452,6 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
         score_add += 34
         findings.append("High-risk executable or archive attachment referenced in email")
 
-    # 4. Threat intel / forensics from caller
     email_src = extra_intel.get("source_email_forensics") or {}
     if email_src.get("status") == "checked":
         if email_src.get("is_disposable"):
