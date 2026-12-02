@@ -12,7 +12,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 from google import genai
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageOps
 
 GEMINI_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
 gemini_client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
@@ -21,7 +21,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v28_scamsense_full_clean"
+CACHE_SCHEMA_VERSION = "v30_scamsense_qr_logo_restored"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -145,9 +145,10 @@ IMAGE_THREAT_KEYWORDS = (
     "token missing", "vulnerable", "vulnerability", "captured username",
     "captured password", "credentials", "keylogger", "trojan", "malware",
     "ransomware", "backdoor", "shell", "hacked", "breach", "unauthorized",
+    "session cookies", "request forgery", "anti-csrf", "not secure",
     "account suspended", "account blocked", "verify your account", "enter otp",
     "share otp", "upi pin", "cvv", "kyc expired", "update kyc", "lottery",
-    "claim prize", "you won", "not secure"
+    "claim prize", "you won", "phishing", "scam", "fraud", "alert"
 )
 
 
@@ -278,7 +279,7 @@ def _module_focus_guide(content_type: str) -> str:
     key = _normalize_module_key(content_type)
     guides = {
         "url": "Inspect URL structure, HTTPS/protocol, path/query parameters, redirects, URL shorteners, PhishTank/VirusTotal/SafeBrowsing intelligence, live page behaviour, and phishing/malware keywords.",
-        "qr": "Inspect decoded QR/UPI payload, destination domain/VPA, payment/redirect traps, and visual/logo context while keeping normal safe QR codes SAFE.",
+        "qr": "Inspect decoded QR/UPI payload, stylized/logo/dot QR patterns, destination domain/VPA, payment/redirect traps, and visual context while keeping normal safe QR codes SAFE.",
         "email": "Inspect sender authenticity, subdomain/domain anomalies, lookalike/impersonation domains, urgent/phishing keywords, embedded links, and behaviour.",
         "message": "Inspect SMS/chat urgency, prize/KYC/OTP/UPI lures, suspicious links, and sender/impersonation tactics.",
         "document": "Inspect document content, embedded links or lures, data-exposure risks, and social engineering cues.",
@@ -472,13 +473,39 @@ def _extract_image_text_local(image_bytes: bytes | None) -> str:
         return ""
     try:
         import pytesseract  # type: ignore
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        txt = pytesseract.image_to_string(img)
-        if txt and txt.strip():
-            return txt.strip()
+
+        base_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        w, h = base_img.size
+        if max(w, h) < 1200:
+            scale = min(2.5, 1400.0 / max(1, max(w, h)))
+            up_img = base_img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+        else:
+            up_img = base_img
+
+        gray = ImageOps.grayscale(up_img)
+        high_contrast = ImageEnhance.Contrast(ImageOps.autocontrast(gray)).enhance(2.2)
+        inverted = ImageOps.invert(high_contrast)
+
+        variants = [base_img, high_contrast, inverted]
+        chunks: list[str] = []
+        seen_lines: set[str] = set()
+
+        for variant in variants:
+            try:
+                raw_txt = pytesseract.image_to_string(variant, config="--psm 6") or ""
+            except Exception:
+                raw_txt = ""
+            for line in raw_txt.splitlines():
+                clean_line = " ".join(line.strip().split())
+                if len(clean_line) >= 2:
+                    key = clean_line.lower()
+                    if key not in seen_lines:
+                        seen_lines.add(key)
+                        chunks.append(clean_line)
+
+        return "\n".join(chunks)[:1500].strip()
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) -> tuple[int, list[str], str]:
@@ -510,7 +537,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
             '  "has_malicious_or_phishing_link_text": boolean,\n'
             '  "has_scam_or_harmful_screenshot_or_visual": boolean,\n'
             '  "risk_level": "SAFE" | "SUSPICIOUS" | "HIGH RISK",\n'
-            '  "extracted_text": "all visible text or URLs in the image (up to 400 chars)",\n'
+            '  "extracted_text": "all visible text or URLs in the image (up to 500 chars)",\n'
             '  "reason": "concise factual explanation in one sentence"\n'
             "}\n"
             "Rules:\n"
@@ -526,17 +553,17 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                     data_vis = json.loads(m_json.group(0))
                     vis_ocr = str(data_vis.get("extracted_text") or "").strip()
                     if vis_ocr:
-                        ocr_text = f"{ocr_text} {vis_ocr}".strip()
+                        ocr_text = f"{ocr_text}\n{vis_ocr}".strip()
                     vis_reason = str(data_vis.get("reason") or "").strip()
                     vis_level = str(data_vis.get("risk_level") or "SAFE").strip().upper()
                     is_normal_photo = bool(data_vis.get("is_normal_everyday_or_person_photo"))
                     has_link_txt = bool(data_vis.get("has_malicious_or_phishing_link_text"))
                     has_harm_vis = bool(data_vis.get("has_scam_or_harmful_screenshot_or_visual"))
 
-                    if ocr_text:
+                    if vis_ocr:
                         vis_urls = re.findall(
                             r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?)",
-                            ocr_text,
+                            vis_ocr,
                             flags=re.IGNORECASE,
                         )
                         for vu in vis_urls[:3]:
@@ -559,12 +586,16 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                 except Exception:
                     pass
 
-    scan_blob = f"{combined_txt} {ocr_text}".lower()
+    scan_blob = f"{combined_txt}\n{ocr_text}".lower()
     if scan_blob.strip():
         kw_hits = [k for k in IMAGE_THREAT_KEYWORDS if k in scan_blob]
         if kw_hits:
-            score_add += 70
+            score_add += 75
             findings.append(f"Threat/exploit/scam indicators in image text: {', '.join(kw_hits[:4])}")
+
+        if re.search(r"\b(username|password|passwd|pwd|otp|pin|cvv|token|cookie|session)\s*[:=]", scan_blob):
+            score_add += 45
+            findings.append("Sensitive credential, token, or session data pattern detected in image text")
 
         blob_urls = re.findall(
             r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?)",
@@ -574,8 +605,8 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
         for bu in blob_urls[:3]:
             full_bu = bu if bu.lower().startswith("http") else "https://" + bu
             bs, br = _detect_abnormal_url_patterns(full_bu, is_qr=False)
-            if bs > 0:
-                score_add += max(48, bs)
+            if bs > 0 or bu.lower().startswith("http://"):
+                score_add += max(50, bs)
                 findings.append(f"Suspicious/unencrypted URL detected in image: '{bu}'")
                 findings.extend(br[:2])
 
@@ -1067,9 +1098,11 @@ def _evaluate_score_and_reasons(
         reasons.append(f"Scam/social-engineering lure keywords ({', '.join(scam_hits[:3])})")
 
     if is_qr:
-        if "stylized / undecoded payload" in (content_type or "").lower():
+        ct_low = (content_type or "").lower()
+        txt_low = (text_data or "").lower()
+        if "stylized / undecoded payload" in ct_low or "stylized" in txt_low or "logo" in txt_low:
             score += 36
-            reasons.append("Stylized/logo QR could not be decoded reliably—high blind-scan risk")
+            reasons.append("Stylized/logo QR detected—verify visual/logo authenticity and destination before scanning")
         if target_url and scheme == "HTTP" and not is_legit_host:
             score += 24
             reasons.append("QR link uses unencrypted HTTP")
