@@ -533,18 +533,18 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
 
     if image_bytes and gemini_client:
         vision_prompt = (
-            "You are ScamSense AI's Image Text & Code Threat Analyzer. Read ALL text, code, commands, logs, or URLs inside this image and analyze whether the text/code is risky or malicious.\n"
+            "You are ScamSense AI's Image Text & Code Threat Analyzer. Read ALL visible text, code, scripts, terminal commands, logs, or URLs inside this image and decide if the content is SAFE, SUSPICIOUS, or HIGH RISK.\n"
             "Return ONLY a valid JSON object (no markdown fences) with these exact keys:\n"
             "{\n"
-            '  "is_normal_everyday_or_person_photo": boolean,\n'
             '  "has_malicious_or_risky_text_or_code": boolean,\n'
             '  "risk_level": "SAFE" | "SUSPICIOUS" | "HIGH RISK",\n'
             '  "extracted_text": "exact text, code, commands, or URLs read from the image (up to 700 chars)",\n'
-            '  "reason": "concise factual explanation based on the text/code read in the image"\n'
+            '  "reason": "concise factual explanation based on the text/code inside the image"\n'
             "}\n"
             "Rules:\n"
-            "- Read and analyze the text/code in the image directly. If the image shows malicious/exploit/attack code, suspicious scripts/commands, credential/token/cookie capture, phishing/scam lures, fake alerts, or risky URLs/HTTP links, set has_malicious_or_risky_text_or_code to true and risk_level to HIGH RISK or SUSPICIOUS.\n"
-            "- If the image is a normal everyday/person photo or clean harmless image with no risky text/code/links, set is_normal_everyday_or_person_photo to true and risk_level to SAFE."
+            "- Always read any text/code inside the image first.\n"
+            "- If the image contains malicious/exploit/attack code, dangerous commands/scripts, credential/password/OTP/token/cookie leaks, phishing/scam messages, fake warnings, or suspicious/HTTP URLs, set has_malicious_or_risky_text_or_code to true and risk_level to HIGH RISK or SUSPICIOUS.\n"
+            "- Only set risk_level to SAFE if the image is a harmless everyday/person photo or contains benign non-malicious content."
         )
         raw_vis = _call_gemini_safe(vision_prompt, image_bytes=image_bytes)
         if raw_vis:
@@ -557,8 +557,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                     if vis_ocr:
                         ocr_text = f"{ocr_text}\n{vis_ocr}".strip()
                     vis_reason = str(data_vis.get("reason") or "").strip()
-                    vis_level = str(data_vis.get("risk_level") or "SAFE").strip().upper()
-                    is_normal_photo = bool(data_vis.get("is_normal_everyday_or_person_photo"))
+                    vis_level = str(data_vis.get("risk_level") or "SAFE").strip().upper().replace("_", " ")
                     has_risky_txt = bool(data_vis.get("has_malicious_or_risky_text_or_code"))
 
                     if vis_ocr:
@@ -575,15 +574,17 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                                 findings.append(f"URL in image text flagged: '{vu}'")
                                 findings.extend(ur[:2])
 
-                    if not is_normal_photo:
-                        if has_risky_txt or vis_level == "HIGH RISK":
-                            score_add += 76
-                            findings.append(vis_reason or "Malicious or risky text/code detected inside image")
-                        elif vis_level == "SUSPICIOUS":
-                            score_add += 45
-                            findings.append(vis_reason or "Suspicious text/code pattern detected inside image")
+                    if has_risky_txt or vis_level == "HIGH RISK":
+                        score_add += 76
+                        findings.append(vis_reason or "Malicious or risky text/code detected inside image")
+                    elif vis_level == "SUSPICIOUS":
+                        score_add += 45
+                        findings.append(vis_reason or "Suspicious text/code pattern detected inside image")
                 except Exception:
-                    pass
+                    low_raw = cleaned.lower()
+                    if any(w in low_raw for w in ("high risk", "malicious", "exploit", "phishing", "scam", "credential")):
+                        score_add += 72
+                        findings.append("Risky/malicious content detected in image analysis")
 
     scan_blob = f"{combined_txt}\n{ocr_text}".lower()
     if scan_blob.strip():
@@ -610,7 +611,6 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                 findings.extend(br[:2])
 
     return score_add, findings, ocr_text
-
 
 def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[int, list[str]]:
     score_add = 0
