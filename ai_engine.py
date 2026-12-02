@@ -21,7 +21,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v25_scamsense_safe_qr_balanced"
+CACHE_SCHEMA_VERSION = "v26_scamsense_complete_image_fix"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -138,6 +138,17 @@ REDIRECT_PARAM_NAMES = {
     "url", "next", "redirect", "redirect_uri", "redirect_url",
     "return", "return_url", "dest", "destination", "target", "goto", "link", "continue", "to"
 }
+
+IMAGE_THREAT_KEYWORDS = (
+    "exploit", "infection", "csrf", "xss", "sql injection", "sqli", "rce",
+    "exfiltrated", "exfiltration", "payload", "injected", "bypassed",
+    "token missing", "vulnerable", "vulnerability", "captured username",
+    "captured password", "credentials", "keylogger", "trojan", "malware",
+    "ransomware", "backdoor", "shell", "hacked", "breach", "unauthorized",
+    "account suspended", "account blocked", "verify your account", "enter otp",
+    "share otp", "upi pin", "cvv", "kyc expired", "update kyc", "lottery",
+    "claim prize", "you won", "not secure"
+)
 
 
 def get_tier(score: int) -> str:
@@ -271,7 +282,7 @@ def _module_focus_guide(content_type: str) -> str:
         "email": "Inspect sender authenticity, subdomain/domain anomalies, lookalike/impersonation domains, urgent/phishing keywords, embedded links, and behaviour.",
         "message": "Inspect SMS/chat urgency, prize/KYC/OTP/UPI lures, suspicious links, and sender/impersonation tactics.",
         "document": "Inspect document content, embedded links or lures, data-exposure risks, and social engineering cues.",
-        "image": "Inspect visible text, malicious/phishing links in text/screenshots, scam/credential/fake-alert screens, or harmful visual content while keeping normal everyday/person photos SAFE.",
+        "image": "Inspect visible text, malicious/phishing links in text/screenshots, scam/credential/fake-alert/exploit screens, or harmful visual content while keeping normal everyday/person photos SAFE.",
     }
     return guides.get(key, "Inspect observed threat indicators, context, user impact, and safe action steps.")
 
@@ -463,17 +474,17 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
 
     combined_txt = f"{text_data or ''}".strip()
     found_urls = re.findall(
-        r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+(?:tk|ml|ga|cf|gq|xyz|top|click|loan|icu|buzz|sbs|cfd|online|shop|site|pages\.dev|workers\.dev|trycloudflare\.com|ngrok-free\.app)(?:/[^\s<>\"']*)?)",
+        r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?)",
         combined_txt,
         flags=re.IGNORECASE,
     )
-    for u in found_urls[:2]:
+    for u in found_urls[:3]:
         full_u = u if u.lower().startswith("http") else "https://" + u
         u_score, u_reasons = _detect_abnormal_url_patterns(full_u, is_qr=False)
         t_score, t_reasons = _detect_hidden_or_tricky_payloads(full_u, combined_txt)
         if u_score > 0 or t_score > 0:
-            score_add += max(34, u_score + t_score)
-            findings.append(f"Malicious/suspicious link text inside image/input: '{u}'")
+            score_add += max(40, u_score + t_score)
+            findings.append(f"Malicious/suspicious link in image/input: '{u}'")
             findings.extend((u_reasons + t_reasons)[:2])
 
     if image_bytes and gemini_client:
@@ -485,12 +496,12 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
             '  "has_malicious_or_phishing_link_text": boolean,\n'
             '  "has_scam_or_harmful_screenshot_or_visual": boolean,\n'
             '  "risk_level": "SAFE" | "SUSPICIOUS" | "HIGH RISK",\n'
-            '  "extracted_text": "short string of visible text or links (max 200 chars)",\n'
+            '  "extracted_text": "all visible text or URLs in the image (up to 400 chars)",\n'
             '  "reason": "concise factual explanation in one sentence"\n'
             "}\n"
             "Rules:\n"
-            "- Normal photos of people, selfies, portraits, nature, food, pets, or clean everyday scenes with NO scam/phishing/harmful content MUST be SAFE (is_normal_everyday_or_person_photo=true).\n"
-            "- Any screenshot or image showing malicious/phishing/suspicious URLs or links, fake login/OTP/KYC/bank/prize/payment scam prompts, threats, self-harm/violence/explicit/harmful material, or deceptive alerts MUST be SUSPICIOUS or HIGH RISK."
+            "- Normal photos of people, selfies, portraits, nature, food, pets, or clean everyday scenes with NO scam/phishing/exploit/harmful content MUST be SAFE.\n"
+            "- Any screenshot or image showing exploit/attack/CSRF/malware/credential-leaks, malicious/phishing/HTTP/suspicious URLs or links, fake login/OTP/KYC/bank/prize/payment scam prompts, or harmful/deceptive visuals MUST be HIGH RISK or SUSPICIOUS."
         )
         raw_vis = _call_gemini_safe(vision_prompt, image_bytes=image_bytes)
         if raw_vis:
@@ -507,25 +518,50 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                     has_harm_vis = bool(data_vis.get("has_scam_or_harmful_screenshot_or_visual"))
 
                     if ocr_text:
-                        vis_urls = re.findall(r"https?://[^\s<>\"']+", ocr_text, flags=re.IGNORECASE)
-                        for vu in vis_urls[:2]:
-                            us, ur = _detect_abnormal_url_patterns(vu, is_qr=False)
+                        vis_urls = re.findall(
+                            r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?)",
+                            ocr_text,
+                            flags=re.IGNORECASE,
+                        )
+                        for vu in vis_urls[:3]:
+                            full_vu = vu if vu.lower().startswith("http") else "https://" + vu
+                            us, ur = _detect_abnormal_url_patterns(full_vu, is_qr=False)
                             if us > 0:
-                                score_add += max(36, us)
-                                findings.append(f"Link in image text flagged: '{vu}'")
+                                score_add += max(45, us)
+                                findings.append(f"URL in image flagged: '{vu}'")
                                 findings.extend(ur[:2])
 
                     if has_link_txt:
-                        score_add += 42
+                        score_add += 50
                         findings.append(vis_reason or "Malicious or suspicious link text detected in image")
                     elif has_harm_vis or vis_level == "HIGH RISK":
-                        score_add += 55
-                        findings.append(vis_reason or "Harmful, deceptive, or scam screenshot/visual detected in image")
+                        score_add += 65
+                        findings.append(vis_reason or "Harmful, exploit, or scam screenshot/visual detected in image")
                     elif vis_level == "SUSPICIOUS" and not is_normal_photo:
-                        score_add += 34
+                        score_add += 40
                         findings.append(vis_reason or "Suspicious visual or text indicators detected in image")
                 except Exception:
                     pass
+
+    scan_blob = f"{combined_txt} {ocr_text}".lower()
+    if scan_blob.strip():
+        kw_hits = [k for k in IMAGE_THREAT_KEYWORDS if k in scan_blob]
+        if kw_hits:
+            score_add += 60
+            findings.append(f"Threat/exploit/scam indicators in image text: {', '.join(kw_hits[:4])}")
+
+        blob_urls = re.findall(
+            r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?)",
+            scan_blob,
+            flags=re.IGNORECASE,
+        )
+        for bu in blob_urls[:3]:
+            full_bu = bu if bu.lower().startswith("http") else "https://" + bu
+            bs, br = _detect_abnormal_url_patterns(full_bu, is_qr=False)
+            if bs > 0:
+                score_add += max(42, bs)
+                findings.append(f"Suspicious/unencrypted URL detected in image: '{bu}'")
+                findings.extend(br[:2])
 
     return score_add, findings, ocr_text
 
