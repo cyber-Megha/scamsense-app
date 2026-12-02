@@ -797,9 +797,13 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
     contents: list = [prompt]
     if image_bytes:
         try:
-            contents.append(_prepare_image_for_vision(image_bytes))
-        except Exception:
-            pass
+            prepared_img = _prepare_image_for_vision(image_bytes)
+            if prepared_img is not None:
+                contents.append(prepared_img)
+        except Exception as exc:
+            print("[GEMINI_DEBUG] image prep failed:", exc)
+
+    wait_seconds = 14.0 if image_bytes else 7.0
 
     for model_name in GEMINI_MODELS:
         try:
@@ -809,17 +813,18 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
                     model=model_name,
                     contents=contents,
                 )
-                resp = fut.result(timeout=6.0)
+                resp = fut.result(timeout=wait_seconds)
             txt = getattr(resp, "text", None)
-            if txt and len(txt.strip()) >= 15:
+            if txt and txt.strip():
                 return txt.strip()
         except FuturesTimeoutError:
+            print(f"[GEMINI_DEBUG] timeout on {model_name} after {wait_seconds}s")
             continue
-        except Exception:
+        except Exception as exc:
+            print(f"[GEMINI_DEBUG] error on {model_name}: {exc}")
             continue
 
     return None
-
 
 def _summarize_behaviour(beh: dict, scheme: str) -> str:
     if not beh:
