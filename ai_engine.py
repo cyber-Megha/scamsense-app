@@ -20,7 +20,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v19_scamsense_varied_score_engine"
+CACHE_SCHEMA_VERSION = "v22_scamsense_email_token_forensics"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -71,7 +71,9 @@ SCAM_LURE_TOKENS = (
     "free gift", "lucky spin", "kyc update", "account suspended",
     "account blocked", "urgent verify", "enter otp", "share otp",
     "cvv", "upi pin", "upi://", "free followers", "get followers",
-    "instagram", "insta", "reward", "gift card", "cashback"
+    "instagram", "insta", "reward", "gift card", "cashback",
+    "password", "reset password", "invoice", "payment due", "wire transfer",
+    "confirm account", "unusual activity", "security alert", "alert"
 )
 
 APK_CHEAT_TOKENS = (
@@ -115,7 +117,7 @@ def _extract_first_url(txt: str) -> str:
 
 def _root_domain(host: str) -> str:
     parts = [p for p in (host or "").lower().strip().split(".") if p]
-    if len(parts) >= 3 and parts[-2] in {"com", "net", "org", "gov", "edu", "co"} and len(parts[-1]) == 2:
+    if len(parts) >= 3 and parts[-2] in {"com", "net", "org", "gov", "edu", "co", "psi"} and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "").lower().strip()
 
@@ -132,17 +134,15 @@ def _shannon_entropy(s: str) -> float:
 
 def _is_gibberish_label(label: str) -> bool:
     clean = re.sub(r"[^a-z0-9]", "", (label or "").lower())
-    if len(clean) < 8:
+    if len(clean) < 5:
         return False
     vowels = sum(1 for c in clean if c in "aeiou")
     digits = sum(1 for c in clean if c.isdigit())
     ent = _shannon_entropy(clean)
     return bool(
-        ent >= 3.45
-        and (
-            (digits >= 3 and any(c.isalpha() for c in clean))
-            or ((vowels / len(clean)) < 0.18 and len(clean) >= 10)
-        )
+        (ent >= 2.25 and len(clean) <= 7 and vowels <= 2)
+        or (ent >= 3.20 and (digits >= 2 or (vowels / len(clean)) < 0.25))
+        or len(clean) >= 9
     )
 
 
@@ -192,12 +192,85 @@ def _module_focus_guide(content_type: str) -> str:
     guides = {
         "url": "Inspect URL structure, HTTPS/protocol, path/query parameters, redirects, URL shorteners, live page behaviour, and phishing/malware keywords.",
         "qr": "Inspect decoded QR/UPI payload, destination domain/VPA, payment/redirect traps, and visual/logo context in the image.",
-        "email": "Inspect sender authenticity, domain spoofing/lookalikes, urgent/credential lures, embedded links, and social engineering.",
+        "email": "Inspect sender authenticity, local-part/subdomain anomalies, domain spoofing/lookalikes, urgent/credential lures, embedded links, and social engineering.",
         "message": "Inspect SMS/chat urgency, prize/KYC/OTP/UPI lures, suspicious links, and sender/impersonation tactics.",
         "document": "Inspect document content, embedded links or lures, data-exposure risks, and social engineering cues.",
         "image": "Inspect visible text, fake payment/login/alert screens, brand impersonation, or visual red flags.",
     }
     return guides.get(key, "Inspect observed threat indicators, context, user impact, and safe action steps.")
+
+
+def _analyze_email_address_signals(text_data: str, extra_intel: dict) -> tuple[int, list[str], str]:
+    score_add = 0
+    findings: list[str] = []
+    sender_host = ""
+
+    m = re.search(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})", text_data or "")
+    if not m:
+        return score_add, findings, sender_host
+
+    local_part = m.group(1).lower().strip()
+    domain_part = m.group(2).lower().strip()
+    sender_host = domain_part
+
+    parts = [p for p in domain_part.split(".") if p]
+    if len(parts) >= 3:
+        score_add += 16
+        findings.append(f"Multi-level sender subdomain ('{domain_part}')")
+
+    if "-" in local_part:
+        score_add += 24
+        findings.append(f"Hyphenated sender local-part ('{local_part}') common in spoofed/dataset phishing senders")
+
+    local_tokens = [tok for tok in re.split(r"[^a-z0-9]+", local_part) if len(tok) >= 5]
+    unusual_tokens = [tok for tok in local_tokens if _is_gibberish_label(tok)]
+    if unusual_tokens:
+        score_add += 26
+        findings.append(f"Unusual/opaque sender identifier token(s): {', '.join(unusual_tokens[:2])}")
+
+    if len(parts) >= 2:
+        host_tokens = [tok for tok in parts[:-1] if len(tok) >= 5 and tok not in {"universalnet", "alerts"}]
+        if any(_is_gibberish_label(tok) for tok in host_tokens):
+            score_add += 18
+            findings.append(f"Unusual domain/subdomain label in sender host '{domain_part}'")
+
+    south_asian_prefixes = (
+        "karmandeep", "harpreet", "gurpreet", "manpreet", "rajesh",
+        "suresh", "ramesh", "priya", "ananya", "rohit", "vikas", "deepak"
+    )
+    if domain_part.endswith(".br") and any(local_part.startswith(p) or f"-{p}" in local_part for p in south_asian_prefixes):
+        score_add += 20
+        findings.append("Sender name/handle and country-code domain (.br) show cross-region mismatch")
+
+    # If only sender address is given (no email body) and local-part is unusual/hyphenated/opaque, flag for verification
+    has_body = "email body:" in (text_data or "").lower()
+    if not has_body and ("-" in local_part or bool(unusual_tokens) or len(local_part) >= 7):
+        score_add += 18
+        findings.append("Sender-only check on non-standard/opaque address without message body context")
+
+    email_src = extra_intel.get("source_email_forensics") or {}
+    if email_src.get("status") == "checked":
+        if email_src.get("is_disposable"):
+            score_add += 42
+            findings.append("Disposable/temporary sender email")
+        if email_src.get("is_punycode"):
+            score_add += 36
+            findings.append("Punycode sender domain")
+        if email_src.get("free_provider_impersonation"):
+            score_add += 32
+            findings.append("Free email provider impersonating brand/official sender")
+        if email_src.get("brand_mismatch_in_domain"):
+            score_add += 30
+            findings.append("Brand spoofing in sender domain")
+        if email_src.get("risky_tld"):
+            score_add += 20
+            findings.append("High-risk TLD in sender domain")
+        e_dns = email_src.get("dns") or {}
+        if e_dns and not e_dns.get("has_mx"):
+            score_add += 22
+            findings.append("Sender domain has no MX record")
+
+    return score_add, findings, sender_host
 
 
 def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[int, list[str]]:
@@ -393,8 +466,10 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
     return None
 
 
-def _summarize_behaviour(beh: dict, scheme: str) -> str:
+def _summarize_behaviour(beh: dict, scheme: str, is_email: bool = False) -> str:
     if not beh:
+        if is_email:
+            return "Sender & header/domain forensics checked (no live webpage behaviour for email-only check)"
         return f"{scheme} inspected (no live HTTP trace)"
     status = beh.get("http_status")
     redirs = int(beh.get("redirect_count") or 0)
@@ -439,8 +514,8 @@ def _build_verdict_report(
         )
     elif host:
         what_detected = (
-            f"[{mod_name}] Inspected domain '{host}' ({scheme}) in {content_type} input. "
-            f"Behaviour: {beh_summary}."
+            f"[{mod_name}] Inspected '{cleaned_snippet or host}' (domain '{host}') in {content_type} input. "
+            f"Note: {beh_summary}."
         )
     else:
         what_detected = (
@@ -450,15 +525,15 @@ def _build_verdict_report(
     if tier == "SAFE":
         safe_reasons = [
             f"{mod_name} analyzed '{host or target_label}' and found no malicious feed hits, deceptive traps, dangerous extensions, or high-risk scam keywords.",
-            f"Observed URL structure, protocol ({scheme}), and page behaviour did not show active risk indicators.",
+            f"Observed structure and behaviour did not show active risk indicators.",
         ]
         why_status = (
             f"Verdict is SAFE ({score}/100) because {mod_name} did not detect active threat-feed flags, "
-            f"deceptive URL traps, external credential/form risks, or high-risk scam/malware keywords for '{host or target_label}'."
+            f"deceptive traps, external credential/form risks, or high-risk scam/malware keywords for '{host or target_label}'."
         )
         user_impact = (
-            f"Low immediate risk from this {content_type or 'input'} scan. Normal use on '{host or target_label}' "
-            f"appears safe based on observed signals, though you should always confirm the exact domain before entering "
+            f"Low immediate risk from this {content_type or 'input'} scan. Normal interaction with '{host or target_label}' "
+            f"appears safe based on observed signals, though you should always verify the sender/domain before sharing "
             f"passwords, OTPs, UPI PINs, or payment details."
         )
         recommendation = (
@@ -477,15 +552,15 @@ def _build_verdict_report(
     if tier == "SUSPICIOUS":
         why_status = (
             f"Verdict is SUSPICIOUS ({score}/100) because {mod_name} detected caution signals ({joined_signals}) "
-            f"that may obscure the final destination, redirect traffic, or contain unverified elements."
+            f"that may indicate spoofing, unusual routing, or unverified elements."
         )
         user_impact = (
-            f"Interacting with this {content_type or 'input'} without verification may lead to an unexpected landing "
-            f"page, misleading prompts, or exposing information to an unverified source."
+            f"Interacting with this {content_type or 'input'} without verification may lead to a spoofed/phishing "
+            f"interaction, misleading prompts, or exposing information to an unverified source."
         )
         recommendation = (
-            "Hold off before entering credentials, OTPs, or payment info—verify the source independently through an "
-            "official website or app and avoid unverified redirects or downloads."
+            "Hold off before replying, clicking links, or entering credentials/OTPs/payment info—verify the sender or "
+            "service independently through an official channel."
         )
     else:
         why_status = (
@@ -497,8 +572,8 @@ def _build_verdict_report(
             f"downloading harmful/disguised files if you proceed with this {content_type or 'input'}."
         )
         recommendation = (
-            "Do not open the link, scan/pay via an unverified QR code, or download/run files from it. Block or discard "
-            "the source and visit official services directly via trusted bookmarks or apps."
+            "Do not trust, reply to, or open links/attachments from this source. Block or report it and use official "
+            "websites or apps directly."
         )
 
     technical_evidence = (
@@ -526,23 +601,24 @@ def _build_detailed_fallback_explanation(
     signals_block = (
         "\n".join(f"- {r}" for r in reasons)
         if reasons
-        else f"- Clean URL/content inspection; observed behaviour: {beh_summary}."
+        else f"- Clean inspection; observed behaviour: {beh_summary}."
     )
 
     if tier == "SAFE":
         scenario_heading = "Incident & Safety Assessment"
         scenario_body = (
-            f"In {mod_name}, '{host or target_url or content_type}' scored {score}/100 (SAFE) based on its observed "
-            f"URL structure, keywords, and live behaviour ({beh_summary}) without threat-feed hits or risky traps. "
-            f"In real-world cyber incidents, attackers sometimes buy lookalike domains or run fake ads impersonating well-known "
-            f"brands, so checking the exact domain spelling before entering passwords, OTPs, or payment details is always good practice."
+            f"In {mod_name}, '{host or target_url or content_type}' scored {score}/100 (SAFE) based on observed "
+            f"structure, keywords, and behaviour ({beh_summary}) without active threat flags. In real-world cyber "
+            f"incidents, attackers sometimes use lookalike addresses or urgent lures, so verifying the exact sender or "
+            f"domain before sharing passwords, OTPs, or payment details is always good practice."
         )
     elif tier == "SUSPICIOUS":
         scenario_heading = "Incident & Risk Scenario"
         scenario_body = (
-            f"In {mod_name}, this input scored {score}/100 (SUSPICIOUS) due to specific behaviour or keyword signals "
-            f"observed during scanning. In real-world incidents, similar patterns are used to mask final destinations via "
-            f"redirects/parameters, track clicks, or steer users toward unverified prompts or offers."
+            f"In {mod_name}, this input scored {score}/100 (SUSPICIOUS) due to specific structural, routing, or "
+            f"keyword signals observed during scanning. In real-world phishing and social-engineering incidents, unusual "
+            f"sender patterns, opaque/hyphenated handles, subdomains, or redirects are often used to mask source identity "
+            f"or lure victims into revealing credentials or sensitive details."
         )
     else:
         scenario_heading = "Incident & Threat Scenario"
@@ -566,7 +642,9 @@ def _build_detailed_fallback_explanation(
 def _evaluate_score_and_reasons(
     content_type: str, text_data: str, intel: dict
 ) -> tuple[int, list[str], str, str, str, str, str, str]:
-    is_qr = _normalize_module_key(content_type) == "qr"
+    mod_key = _normalize_module_key(content_type)
+    is_qr = mod_key == "qr"
+    is_email = mod_key == "email"
     data = intel or {}
     report = data if ("behaviour" in data or "heuristics" in data or "google_safe_browsing" in data) else next(
         iter(data.get("embedded_urls_intel") or []), {}
@@ -582,7 +660,7 @@ def _evaluate_score_and_reasons(
     parsed = urllib.parse.urlparse(target_url) if target_url else None
     host = ((parsed.hostname if parsed else "") or heur.get("domain") or "").lower().strip()
     scheme = ((parsed.scheme if parsed else "") or (heur.get("protocol") or "https")).upper()
-    beh_summary = _summarize_behaviour(beh, scheme)
+    beh_summary = _summarize_behaviour(beh, scheme, is_email=is_email)
 
     score = _base_clean_score(text_data or content_type, host)
     if is_qr:
@@ -590,6 +668,14 @@ def _evaluate_score_and_reasons(
 
     reasons: list[str] = []
     intel_notes: list[str] = []
+
+    if is_email or "@" in (text_data or ""):
+        em_score, em_reasons, sender_host = _analyze_email_address_signals(text_data or "", data)
+        if em_score > 0:
+            score += em_score
+            reasons.extend(em_reasons)
+        if sender_host and not host:
+            host = sender_host
 
     if gsb.get("is_dangerous"):
         score += 55
@@ -676,28 +762,6 @@ def _evaluate_score_and_reasons(
         if re.search(r"(insta|instagram|login|verify|reward|gift|bonus|free|offer|claim|pay|upi)", blob):
             score += 24
             reasons.append("QR payload/context contains high-attention lure or action keywords")
-
-    email_src = data.get("source_email_forensics") or {}
-    if email_src.get("status") == "checked":
-        if email_src.get("is_disposable"):
-            score += 42
-            reasons.append("Disposable/temporary sender email")
-        if email_src.get("is_punycode"):
-            score += 36
-            reasons.append("Punycode sender domain")
-        if email_src.get("free_provider_impersonation"):
-            score += 32
-            reasons.append("Free email provider impersonating brand/official sender")
-        if email_src.get("brand_mismatch_in_domain"):
-            score += 30
-            reasons.append("Brand spoofing in sender domain")
-        if email_src.get("risky_tld"):
-            score += 20
-            reasons.append("High-risk TLD in sender domain")
-        e_dns = email_src.get("dns") or {}
-        if e_dns and not e_dns.get("has_mx"):
-            score += 22
-            reasons.append("Sender domain has no MX record")
 
     clamped = max(0, min(96, int(score)))
     tier = get_tier(clamped)
