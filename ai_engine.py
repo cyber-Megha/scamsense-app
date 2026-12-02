@@ -21,7 +21,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v30_scamsense_qr_logo_restored"
+CACHE_SCHEMA_VERSION = "v32_scamsense_qr_image_balanced"
 
 GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -139,16 +139,15 @@ REDIRECT_PARAM_NAMES = {
     "return", "return_url", "dest", "destination", "target", "goto", "link", "continue", "to"
 }
 
-IMAGE_THREAT_KEYWORDS = (
+IMAGE_HIGH_RISK_KEYWORDS = (
     "exploit", "infection", "csrf", "xss", "sql injection", "sqli", "rce",
     "exfiltrated", "exfiltration", "payload", "injected", "bypassed",
     "token missing", "vulnerable", "vulnerability", "captured username",
     "captured password", "credentials", "keylogger", "trojan", "malware",
     "ransomware", "backdoor", "shell", "hacked", "breach", "unauthorized",
-    "session cookies", "request forgery", "anti-csrf", "not secure",
-    "account suspended", "account blocked", "verify your account", "enter otp",
-    "share otp", "upi pin", "cvv", "kyc expired", "update kyc", "lottery",
-    "claim prize", "you won", "phishing", "scam", "fraud", "alert"
+    "request forgery", "anti-csrf", "not secure", "enter otp", "share otp",
+    "upi pin", "cvv", "kyc expired", "update kyc", "lottery winner",
+    "claim your prize", "you have won", "phishing"
 )
 
 
@@ -524,7 +523,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
         u_score, u_reasons = _detect_abnormal_url_patterns(full_u, is_qr=False)
         t_score, t_reasons = _detect_hidden_or_tricky_payloads(full_u, combined_txt)
         if u_score > 0 or t_score > 0:
-            score_add += max(45, u_score + t_score)
+            score_add += max(66, u_score + t_score)
             findings.append(f"Malicious/suspicious link in image/input: '{u}'")
             findings.extend((u_reasons + t_reasons)[:2])
 
@@ -569,33 +568,34 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                         for vu in vis_urls[:3]:
                             full_vu = vu if vu.lower().startswith("http") else "https://" + vu
                             us, ur = _detect_abnormal_url_patterns(full_vu, is_qr=False)
-                            if us > 0:
-                                score_add += max(50, us)
+                            if us > 0 or vu.lower().startswith("http://"):
+                                score_add += max(66, us)
                                 findings.append(f"URL in image flagged: '{vu}'")
                                 findings.extend(ur[:2])
 
-                    if has_link_txt:
-                        score_add += 55
-                        findings.append(vis_reason or "Malicious or suspicious link text detected in image")
-                    elif has_harm_vis or vis_level == "HIGH RISK":
-                        score_add += 75
-                        findings.append(vis_reason or "Harmful, exploit, or scam screenshot/visual detected in image")
-                    elif vis_level == "SUSPICIOUS" and not is_normal_photo:
-                        score_add += 45
-                        findings.append(vis_reason or "Suspicious visual or text indicators detected in image")
+                    if not is_normal_photo:
+                        if has_link_txt:
+                            score_add += 66
+                            findings.append(vis_reason or "Malicious or suspicious link text detected in image")
+                        elif has_harm_vis or vis_level == "HIGH RISK":
+                            score_add += 74
+                            findings.append(vis_reason or "Harmful, exploit, or scam screenshot/visual detected in image")
+                        elif vis_level == "SUSPICIOUS":
+                            score_add += 42
+                            findings.append(vis_reason or "Suspicious visual or text indicators detected in image")
                 except Exception:
                     pass
 
     scan_blob = f"{combined_txt}\n{ocr_text}".lower()
     if scan_blob.strip():
-        kw_hits = [k for k in IMAGE_THREAT_KEYWORDS if k in scan_blob]
+        kw_hits = [k for k in IMAGE_HIGH_RISK_KEYWORDS if k in scan_blob]
         if kw_hits:
-            score_add += 75
+            score_add += 74
             findings.append(f"Threat/exploit/scam indicators in image text: {', '.join(kw_hits[:4])}")
 
-        if re.search(r"\b(username|password|passwd|pwd|otp|pin|cvv|token|cookie|session)\s*[:=]", scan_blob):
-            score_add += 45
-            findings.append("Sensitive credential, token, or session data pattern detected in image text")
+        if re.search(r"\b(username|password|passwd|pwd|otp|pin|cvv)\s*[:=]", scan_blob):
+            score_add += 66
+            findings.append("Sensitive credential or authentication secret pattern detected in image text")
 
         blob_urls = re.findall(
             r"(?:https?://[^\s<>\"']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?)",
@@ -606,7 +606,7 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
             full_bu = bu if bu.lower().startswith("http") else "https://" + bu
             bs, br = _detect_abnormal_url_patterns(full_bu, is_qr=False)
             if bs > 0 or bu.lower().startswith("http://"):
-                score_add += max(50, bs)
+                score_add += max(66, bs)
                 findings.append(f"Suspicious/unencrypted URL detected in image: '{bu}'")
                 findings.extend(br[:2])
 
@@ -1011,8 +1011,6 @@ def _evaluate_score_and_reasons(
 
     is_legit_host = _is_legitimate_org_domain(host)
     score = _base_clean_score(text_data or content_type, host)
-    if is_qr and not is_legit_host:
-        score += 6
 
     reasons: list[str] = []
     intel_notes: list[str] = []
@@ -1100,9 +1098,16 @@ def _evaluate_score_and_reasons(
     if is_qr:
         ct_low = (content_type or "").lower()
         txt_low = (text_data or "").lower()
-        if "stylized / undecoded payload" in ct_low or "stylized" in txt_low or "logo" in txt_low:
-            score += 36
-            reasons.append("Stylized/logo QR detected—verify visual/logo authenticity and destination before scanning")
+        has_stylized_qr_signal = (
+            "stylized / undecoded payload" in ct_low
+            or "stylized" in txt_low
+            or "logo" in txt_low
+            or "dot" in txt_low
+        )
+        if has_stylized_qr_signal and pat_score == 0 and feed_score == 0 and not scam_hits:
+            score = max(score, 34)
+            score = min(score, 52)
+            reasons.append("Stylized/logo/dot QR pattern detected—verify destination before opening")
         if target_url and scheme == "HTTP" and not is_legit_host:
             score += 24
             reasons.append("QR link uses unencrypted HTTP")
