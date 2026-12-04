@@ -24,8 +24,8 @@ except Exception:
 VT_API_KEY = (os.getenv("VIRUSTOTAL_API_KEY") or "").strip()
 GSB_API_KEY = (os.getenv("SAFE_BROWSING_API_KEY") or os.getenv("GSB_API_KEY") or "").strip()
 
-PLAYWRIGHT_TIMEOUT_MS = 3200
-MAX_PLAYWRIGHT_SECONDS = 3.8
+PLAYWRIGHT_TIMEOUT_MS = 4500
+MAX_PLAYWRIGHT_SECONDS = 5.0
 _INTEL_POOL = ThreadPoolExecutor(max_workers=6)
 
 RISKY_TLDS = (
