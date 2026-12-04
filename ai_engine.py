@@ -21,7 +21,7 @@ RESULT_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 300
 MAX_CACHE_ITEMS = 256
 MAX_PIPELINE_SECONDS = 12.0
-CACHE_SCHEMA_VERSION = "v35_scamsense_img_fix"
+CACHE_SCHEMA_VERSION = "v36_layer1_structural_ai_engine"
 
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
@@ -43,7 +43,7 @@ KNOWN_LEGIT_ROOT_DOMAINS = {
     "zoom.us", "slack.com", "atlassian.com", "cloudflare.com", "aws.amazon.com",
     "sbi.co.in", "hdfcbank.com", "icicibank.com", "axisbank.com", "npci.org.in",
     "nic.in", "gov.in", "indiapost.gov.in", "irctc.co.in", "wikipedia.org",
-    "paytm.com", "phonepe.com", "gpay.app.goo.gl"
+    "paytm.com", "phonepe.com", "gpay.app.goo.gl", "chatgpt.com", "openai.com"
 }
 
 NORMAL_SUBDOMAIN_LABELS = {
@@ -65,11 +65,12 @@ ARCHIVE_OR_SCRIPT_EXTENSIONS = (
     ".zip", ".rar", ".7z", ".tar", ".gz", ".php", ".asp", ".aspx", ".jsp", ".cgi"
 )
 
+# High-abuse TLDs (excluded common commercial TLDs like .shop, .online, .site, .help, .pics to reduce false positives)
 SUSPICIOUS_TLDS = {
     ".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".click", ".loan",
     ".work", ".date", ".racing", ".party", ".country", ".stream", ".download",
     ".rest", ".icu", ".buzz", ".monster", ".surf", ".cyou", ".sbs", ".cfd",
-    ".quest", ".pics", ".site", ".help", ".online", ".shop", ".vip"
+    ".quest"
 }
 
 FREE_HOST_OR_TUNNEL_SUFFIXES = (
@@ -91,9 +92,8 @@ SCAM_PHISHING_PATH_TOKENS = (
     "consulta", "login", "log-in", "signin", "sign-in", "verify", "verification",
     "kyc", "kyc-update", "update-kyc", "premio", "ganhe", "resgate", "fatura",
     "wallet", "wallet-connect", "claim", "claim-reward", "reward", "bonus",
-    "gift", "prize", "refund", "security", "reset", "confirm", "update",
-    "phish", "phishing", "malware", "scam", "free", "offer", "bank", "upi",
-    "account", "password", "otp", "pay", "invoice", "alert", "auth", "session"
+    "gift", "prize", "refund", "reset", "confirm", "phish", "phishing",
+    "malware", "scam", "upi", "otp", "auth", "session"
 )
 
 HIGH_RISK_PHISHING_KEYWORDS = (
@@ -108,16 +108,13 @@ HIGH_RISK_PHISHING_KEYWORDS = (
     "gift card", "payment overdue", "final notice", "legal action"
 )
 
+# Specific social-engineering lures (kept distinct from everyday words like 'login', 'password', 'shop', 'order')
 MODERATE_LURE_KEYWORDS = (
     "claim prize", "free prize", "you won", "lottery", "jackpot",
     "free gift", "lucky spin", "kyc update", "account suspended",
     "account blocked", "urgent verify", "enter otp", "share otp",
     "cvv", "upi pin", "free followers", "get followers",
-    "reward", "gift card", "cashback",
-    "verify", "urgent", "suspended", "blocked", "locked", "password",
-    "login", "otp", "pin", "invoice", "payment", "refund", "kyc",
-    "prize", "won", "winner", "bonus", "gift", "claim", "click here",
-    "confirm", "security alert", "update", "overdue", "bank", "wallet"
+    "gift card", "cashback", "final notice", "unusual sign-in", "kyc expired"
 )
 
 SCAM_LURE_TOKENS: tuple[str, ...] = tuple(
@@ -156,9 +153,9 @@ IMAGE_MALICIOUS_TEXT_PATTERNS = (
 
 def get_tier(score: int) -> str:
     s = max(0, min(100, int(score)))
-    if s <= 30:
+    if s <= 40:
         return "SAFE"
-    if s <= 60:
+    if s <= 70:
         return "SUSPICIOUS"
     return "HIGH RISK"
 
@@ -218,7 +215,7 @@ def _shannon_entropy(s: str) -> float:
 
 def _is_gibberish_label(label: str) -> bool:
     clean = re.sub(r"[^a-z0-9]", "", (label or "").lower())
-    if not clean or clean in NORMAL_SUBDOMAIN_LABELS or len(clean) < 5:
+    if not clean or clean in NORMAL_SUBDOMAIN_LABELS or len(clean) < 6:
         return False
     vowels = sum(1 for c in clean if c in "aeiou")
     digits = sum(1 for c in clean if c.isdigit())
@@ -229,10 +226,10 @@ def _is_gibberish_label(label: str) -> bool:
         return False
 
     return bool(
-        (len(clean) >= 5 and vowels == 0)
-        or (5 <= len(clean) <= 8 and vowel_ratio <= 0.20 and ent >= 2.2)
-        or (digits >= 3 and any(c.isalpha() for c in clean) and ent >= 3.2)
-        or (len(clean) >= 8 and vowel_ratio < 0.22 and ent >= 3.0)
+        (len(clean) >= 6 and vowels == 0)
+        or (6 <= len(clean) <= 8 and vowel_ratio <= 0.18 and ent >= 2.4)
+        or (digits >= 3 and any(c.isalpha() for c in clean) and ent >= 3.3)
+        or (len(clean) >= 9 and vowel_ratio < 0.20 and ent >= 3.1)
     )
 
 
@@ -335,10 +332,10 @@ def _check_threat_feeds(data: dict, report: dict) -> tuple[int, list[str], list[
             score_add += 60
             reasons.append(f"VirusTotal flagged URL as malicious ({vt_mal or 1} engine hit(s))")
         elif vt_mal == 1:
-            score_add += 45
+            score_add += 42
             reasons.append("VirusTotal security vendor flagged URL as malicious")
         if vt_sus >= 2:
-            score_add += 20
+            score_add += 18
             notes.append(f"VirusTotal marked suspicious ({vt_sus})")
 
     uh = merged.get("urlhaus_threat_feed") or merged.get("urlhaus") or {}
@@ -382,16 +379,16 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
             score_add += 36
             findings.append(f"Punycode/internationalized lookalike sender domain ('{domain_part}')")
         if matched_free:
-            score_add += 28
+            score_add += 26
             findings.append(f"Sender uses free/app/tunnel host ('{matched_free}')")
         if tld in SUSPICIOUS_TLDS:
-            score_add += 24
+            score_add += 22
             findings.append(f"High-risk/unusual TLD ('{tld}') in sender domain")
         if unusual_subdomains:
-            score_add += 24
+            score_add += 22
             findings.append(f"Unusual/suspicious subdomain label(s): {', '.join(unusual_subdomains[:2])}")
         elif len(sub_parts) >= 2 and all(p not in NORMAL_SUBDOMAIN_LABELS for p in sub_parts):
-            score_add += 14
+            score_add += 12
             findings.append(f"Multi-level non-standard subdomain ('{domain_part}')")
 
         for brand in BRAND_IMPERSONATION_NAMES:
@@ -404,42 +401,39 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
                 findings.append(f"Leetspeak/digit-modified brand domain ('{domain_part}')")
                 break
 
-        local_tokens = [tok for tok in re.split(r"[^a-z0-9]+", local_part) if len(tok) >= 5]
+        local_tokens = [tok for tok in re.split(r"[^a-z0-9]+", local_part) if len(tok) >= 6]
         unusual_tokens = [tok for tok in local_tokens if _is_gibberish_label(tok)]
         if unusual_tokens:
-            score_add += 22
+            score_add += 20
             findings.append(f"Unusual/randomized sender token(s): {', '.join(unusual_tokens[:2])}")
-        if "-" in local_part and unusual_tokens:
-            score_add += 14
-            findings.append(f"Hyphenated opaque sender handle ('{local_part}')")
 
     full_low = raw_text.lower()
     high_kw_hits = [kw for kw in HIGH_RISK_PHISHING_KEYWORDS if kw in full_low]
     mod_kw_hits = [kw for kw in MODERATE_LURE_KEYWORDS if kw in full_low]
 
     if high_kw_hits:
-        kw_weight = 38 if (not is_legit_org and not is_trusted_provider) else 22
+        kw_weight = 36 if (not is_legit_org and not is_trusted_provider) else 20
         score_add += kw_weight
-        findings.append(f"High-risk phishing/urgency keywords: {', '.join(high_kw_hits[:3])}")
+        findings.append(f"High-risk phishing/urgency phrases: {', '.join(high_kw_hits[:3])}")
     elif len(mod_kw_hits) >= 2:
-        kw_weight = 28 if (not is_legit_org and not is_trusted_provider) else 14
+        kw_weight = 26 if (not is_legit_org and not is_trusted_provider) else 14
         score_add += kw_weight
-        findings.append(f"Multiple phishing/lure keywords detected: {', '.join(mod_kw_hits[:4])}")
+        findings.append(f"Multiple lure/urgency phrases detected: {', '.join(mod_kw_hits[:4])}")
     elif len(mod_kw_hits) == 1 and (not is_legit_org and not is_trusted_provider):
-        score_add += 18
-        findings.append(f"Phishing/lure keyword detected: '{mod_kw_hits[0]}'")
+        score_add += 16
+        findings.append(f"Lure/urgency phrase detected: '{mod_kw_hits[0]}'")
 
     urls_in_email = re.findall(r"https?://[^\s<>\"']+", raw_text, flags=re.IGNORECASE)
     if urls_in_email:
         for u in urls_in_email[:3]:
             u_host = (urllib.parse.urlparse(u).hostname or "").lower()
             if u_host and _root_domain(u_host) != root_dom and not _is_legitimate_org_domain(u_host):
-                score_add += 22
+                score_add += 20
                 findings.append(f"Email link points to external/unmatched domain '{u_host}'")
                 break
-        if (high_kw_hits or mod_kw_hits) and not is_legit_org:
-            score_add += 18
-            findings.append("Lure/urgency keywords combined with external link in email")
+        if (high_kw_hits or len(mod_kw_hits) >= 2) and not is_legit_org:
+            score_add += 16
+            findings.append("Lure/urgency cues combined with external link in email")
 
     if re.search(r"\b[\w.-]+\.(exe|apk|scr|bat|cmd|ps1|vbs|hta|jar|iso|zip)\b", full_low):
         score_add += 34
@@ -460,12 +454,8 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
             score_add += 30
             findings.append("Brand spoofing in sender domain")
         if email_src.get("risky_tld") and not is_legit_org:
-            score_add += 20
-            findings.append("High-risk TLD in sender domain")
-        e_dns = email_src.get("dns") or {}
-        if e_dns and e_dns.get("checked") and not e_dns.get("has_mx") and not is_legit_org and not is_trusted_provider:
             score_add += 16
-            findings.append("Sender domain has no MX record")
+            findings.append("High-risk TLD in sender domain")
 
     return score_add, findings, sender_host
 
@@ -586,10 +576,6 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                         score_add += 72
                         findings.append("Risky/malicious content detected in image analysis")
 
-    print("[IMG_DEBUG] gemini_client:", bool(gemini_client), "| image_bytes:", len(image_bytes) if image_bytes else 0)
-    print("[IMG_DEBUG] raw_vis:", repr(raw_vis[:300]) if raw_vis else None)
-    print("[IMG_DEBUG] ocr_text:", repr(ocr_text[:300]))
-
     scan_blob = f"{combined_txt}\n{ocr_text}".lower()
     if scan_blob.strip():
         pat_hits = [p for p in IMAGE_MALICIOUS_TEXT_PATTERNS if p in scan_blob]
@@ -615,7 +601,8 @@ def _analyze_image_vision_and_text(image_bytes: bytes | None, text_data: str) ->
                 findings.extend(br[:2])
 
     return score_add, findings, ocr_text
-    
+
+
 def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[int, list[str]]:
     score_add = 0
     findings: list[str] = []
@@ -643,8 +630,8 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
     nested_urls = re.findall(r"https?://[^\s<>\"'&]+", f"{decoded_p}?{decoded_q}#{decoded_f}", flags=re.IGNORECASE)
     for n_url in nested_urls[:2]:
         n_host = (urllib.parse.urlparse(n_url).hostname or "").lower()
-        if n_host and n_host != host:
-            score_add += 28
+        if n_host and _root_domain(n_host) != _root_domain(host):
+            score_add += 26
             findings.append(f"Embedded destination URL ('{n_host}') found inside link path, query, or fragment")
 
     qs = urllib.parse.parse_qs(query, keep_blank_values=True)
@@ -657,16 +644,16 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
                 findings.append(f"Executable/script URI ('{lv.split(':', 1)[0]}:') inside query parameter '{k}'")
             elif lk in REDIRECT_PARAM_NAMES and lv.startswith(("http://", "https://", "//")):
                 r_host = (urllib.parse.urlparse(lv if not lv.startswith("//") else "https:" + lv).hostname or "").lower()
-                if r_host and r_host != host:
-                    score_add += 24
+                if r_host and _root_domain(r_host) != _root_domain(host):
+                    score_add += 22
                     findings.append(f"Redirect parameter '{k}' forwards to external host '{r_host}'")
 
             b64_dec = _decode_b64_safe(v)
             if b64_dec:
                 b64_low = b64_dec.lower()
-                if any(tok in b64_low for tok in ("javascript:", "data:", "<script", ".apk", ".exe", "login", "password", "otp")):
+                if any(tok in b64_low for tok in ("javascript:", "data:", "<script", ".apk", ".exe", "otp", "cvv")):
                     score_add += 30
-                    findings.append(f"Base64-encoded payload in '{k}' contains script, credential, or executable lure")
+                    findings.append(f"Base64-encoded payload in '{k}' contains script, credential lure, or executable")
 
     if frag:
         f_low = decoded_f.lower()
@@ -675,8 +662,8 @@ def _detect_hidden_or_tricky_payloads(target_url: str, full_text: str) -> tuple[
             findings.append("Suspicious script or encoded payload inside URL fragment (#)")
 
     if "%25" in full_low:
-        score_add += 16
-        findings.append("Double URL encoding (%25) detected, often used to evade filters")
+        score_add += 14
+        findings.append("Double URL encoding (%25) detected")
 
     return score_add, findings
 
@@ -705,7 +692,7 @@ def _detect_abnormal_url_patterns(target_url: str, is_qr: bool = False) -> tuple
         score_add += 42
         findings.append(f"High-risk executable/installer/binary extension ({detected_ext or 'binary'}) in URL")
     elif any(path.endswith(ext) or f"{ext}?" in f"{path}?{query}" for ext in ARCHIVE_OR_SCRIPT_EXTENSIONS):
-        score_add += 24
+        score_add += 20
         findings.append(f"Archive or server-script extension ({detected_ext or 'archive/script'}) in URL")
 
     if not host:
@@ -718,60 +705,52 @@ def _detect_abnormal_url_patterns(target_url: str, is_qr: bool = False) -> tuple
     is_legit = _is_legitimate_org_domain(host)
 
     if is_ip:
-        score_add += 42
+        score_add += 40
         findings.append("Direct IP address used instead of a domain name")
     if "xn--" in host and not is_legit:
         score_add += 44
         findings.append("Punycode (xn--) internationalized/homoglyph domain detected")
     if tld in SUSPICIOUS_TLDS and not is_legit:
-        score_add += 34
-        findings.append(f"High-abuse or low-cost TLD ('{tld}') on '{host}'")
+        score_add += 28
+        findings.append(f"High-abuse TLD ('{tld}') on '{host}'")
 
     matched_free = next((suf for suf in FREE_HOST_OR_TUNNEL_SUFFIXES if host.endswith(suf)), None)
     if matched_free and not is_legit:
-        score_add += 30
+        score_add += 24
         findings.append(f"Hosted on free/app/tunnel subdomain ('{matched_free}')")
 
     if root_dom in SHORTENER_DOMAINS or host in SHORTENER_DOMAINS:
-        score_add += 34
+        score_add += 28
         findings.append(f"URL shortener ('{host}') hides the final target address")
 
     if scheme == "http" and not is_legit:
-        score_add += 38 if is_qr else 36
+        score_add += 22
         findings.append("Uses unencrypted HTTP instead of HTTPS")
 
     sub_labels = parts[:-2] if len(parts) > 2 else []
-    if len(sub_labels) >= 2 and not is_legit:
-        score_add += 20
-        findings.append(f"Subdomain structure ({len(sub_labels)} subdomain label(s)) on '{host}'")
+    if len(sub_labels) >= 3 and not is_legit:
+        score_add += 16
+        findings.append(f"Deep subdomain structure ({len(sub_labels)} subdomain labels) on '{host}'")
 
     gib_labels = [lbl for lbl in (parts[:-1] if len(parts) >= 2 else parts) if _is_gibberish_label(lbl)]
     if gib_labels and not is_legit:
-        score_add += 30
+        score_add += 26
         findings.append(f"High-entropy/randomized host label(s): {', '.join(gib_labels[:2])}")
 
-    if host.count("-") >= 2 and not is_legit:
-        score_add += 20
-        findings.append("Hyphenated domain name often used in lookalike/phishing links")
+    if host.count("-") >= 3 and not is_legit:
+        score_add += 16
+        findings.append("Multiple hyphens in domain name often used in lookalike links")
 
     for brand in BRAND_IMPERSONATION_NAMES:
         if brand in host and root_dom != f"{brand}.com" and not host.endswith(f".{brand}.com"):
-            score_add += 36
+            score_add += 34
             findings.append(f"Brand keyword '{brand}' in non-official host '{host}'")
             break
 
     matched_lures = [tok for tok in SCAM_PHISHING_PATH_TOKENS if re.search(rf"(?:^|[/?&._-]){re.escape(tok)}(?:$|[/?&._-])", full_low)]
     if matched_lures and not is_legit:
-        score_add += 34 if is_qr else 30
-        findings.append(f"High-risk/lure keywords in URL path or query ({', '.join(matched_lures[:3])})")
-
-    if not is_legit and (path not in ("", "/") or bool(query)) and findings:
-        score_add += 10
-        findings.append("Unverified external domain with active path/query parameters")
-
-    if findings:
-        tie_offset = int(hashlib.md5(target_url.encode("utf-8", errors="ignore")).hexdigest()[:2], 16) % 5
-        score_add += tie_offset
+        score_add += 26
+        findings.append(f"High-risk/lure tokens in URL path or query ({', '.join(matched_lures[:3])})")
 
     return score_add, findings
 
@@ -824,6 +803,7 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
             continue
 
     return None
+
 
 def _summarize_behaviour(beh: dict, scheme: str) -> str:
     if not beh:
@@ -881,12 +861,12 @@ def _build_verdict_report(
 
     if tier == "SAFE":
         safe_reasons = [
-            f"{mod_name} analyzed '{host or target_label}' and found no PhishTank/VirusTotal/SafeBrowsing threat hits, deceptive traps, harmful visuals/text, or high-risk scam keywords.",
+            f"{mod_name} analyzed '{host or target_label}' and found no PhishTank/VirusTotal/SafeBrowsing threat hits, deceptive traps, harmful visuals/text, or high-risk scam cues.",
             f"Observed structure, domain/payload authenticity, and behaviour appear safe.",
         ]
         why_status = (
             f"Verdict is SAFE ({score}/100) because {mod_name} did not detect active threat-feed flags, "
-            f"unusual/spoofed domain or subdomain patterns, harmful/scam visual or text cues, or high-risk keywords for '{host or target_label}'."
+            f"unusual/spoofed domain or subdomain patterns, harmful/scam visual or text cues, or high-risk indicators for '{host or target_label}'."
         )
         user_impact = (
             f"Low immediate risk from this {content_type or 'input'} scan. Normal use on '{host or target_label}' "
@@ -909,7 +889,7 @@ def _build_verdict_report(
     if tier == "SUSPICIOUS":
         why_status = (
             f"Verdict is SUSPICIOUS ({score}/100) because {mod_name} detected caution signals ({joined_signals}) "
-            f"that may indicate unusual domain/subdomain structure, unencrypted HTTP, lure/urgency keywords, or suspicious links/text."
+            f"that may indicate unusual domain/subdomain structure, redirect/form behaviour, lure cues, or suspicious links/text."
         )
         user_impact = (
             f"Interacting with this {content_type or 'input'} without verification may lead to an unexpected landing "
@@ -972,8 +952,8 @@ def _build_detailed_fallback_explanation(
     elif tier == "SUSPICIOUS":
         scenario_heading = "Incident & Risk Scenario"
         scenario_body = (
-            f"In {mod_name}, this input scored {score}/100 (SUSPICIOUS) due to domain/subdomain, HTTP/link, visual, "
-            f"or keyword signals observed during scanning. In real-world incidents, similar patterns are used to mask destinations, "
+            f"In {mod_name}, this input scored {score}/100 (SUSPICIOUS) due to domain/subdomain, redirect/form, visual, "
+            f"or lure signals observed during scanning. In real-world incidents, similar patterns are used to mask destinations, "
             f"use persuasive lures, or steer users toward unverified prompts or offers."
         )
     else:
@@ -1002,7 +982,6 @@ def _evaluate_score_and_reasons(
     is_qr = mod_key == "qr"
     is_email = mod_key == "email"
     is_image = mod_key == "image"
-    is_url = mod_key == "url"
     data = intel or {}
     report = data if ("behaviour" in data or "heuristics" in data or "google_safe_browsing" in data or "phishtank" in data or "virustotal" in data) else next(
         iter(data.get("embedded_urls_intel") or []), {}
@@ -1054,20 +1033,12 @@ def _evaluate_score_and_reasons(
         score += pat_score
         reasons.extend(pat_reasons)
 
-    if is_url and host and not is_legit_host and pat_score == 0 and feed_score == 0:
-        score += 34
-        reasons.append(f"Unverified external domain '{host}' requires caution")
-
-    dom_age = heur.get("domain_age") or {}
-    if dom_age.get("checked") and dom_age.get("is_newly_registered"):
-        score += 20
-        reasons.append(f"Newly registered domain ({dom_age.get('age_days')} days old)")
-
+    # Structural / behaviour checks (do not penalize benign pages just for having a login/password input)
     redirs = int(beh.get("redirect_count") or 0)
     if redirs >= 3:
         score += 18
         reasons.append(f"Redirect chain ({redirs} hops)")
-    elif redirs >= 1 and beh.get("cross_domain_redirect"):
+    elif redirs >= 1 and beh.get("cross_domain_redirect") and not is_legit_host:
         score += 16
         reasons.append("Cross-domain redirect observed")
 
@@ -1076,17 +1047,17 @@ def _evaluate_score_and_reasons(
         reasons.append(f"Multiple hidden iframes detected ({beh.get('hidden_iframes')})")
 
     if beh.get("external_form_actions"):
-        score += 26
+        score += 28
         reasons.append("Page form submits data to an external domain")
 
     if beh.get("has_password_field") and (pat_score > 0 or trick_score > 0 or beh.get("external_form_actions")):
         score += 18
-        reasons.append("Password/login input combined with risky URL/redirect/form behaviour")
+        reasons.append("Credential/password input paired with risky URL, redirect, or external form target")
 
     page_urg = beh.get("urgency_keywords_found") or []
-    if len(page_urg) >= 1 and (pat_score > 0 or trick_score > 0 or beh.get("has_credential_inputs")):
-        score += 20
-        reasons.append(f"Urgency/scam keywords ({', '.join(page_urg[:4])})")
+    if len(page_urg) >= 2 and (pat_score > 0 or trick_score > 0 or beh.get("external_form_actions")):
+        score += 16
+        reasons.append(f"Urgency/lure signals alongside structural risk ({', '.join(page_urg[:3])})")
 
     blob = f"{text_data or ''} {ocr_text} {beh.get('text_snippet') or ''}".lower()
     if "upi://" in blob and not is_legit_host:
@@ -1102,23 +1073,19 @@ def _evaluate_score_and_reasons(
     doc_lure_phrases = [
         "processing fee",
         "bank otp",
-        "share your",
-        "otp",
-        "aadhaar",
-        "aadhar",
-        "won",
-        "lottery",
-        "prize",
-        "claim immediately",
+        "share your otp",
+        "upi pin",
+        "lottery winner",
+        "claim your prize",
+        "kyc expired",
+        "update kyc",
     ]
     doc_hits = [tok for tok in doc_lure_phrases if tok in blob]
 
-    if (scam_hits or len(doc_hits) >= 2) and not is_legit_host:
-        base_boost = 24 if is_qr else (18 if is_email else 26)
-        if len(doc_hits) >= 3:
-            base_boost += 24
-        elif len(doc_hits) == 2:
-            base_boost += 14
+    if (scam_hits or doc_hits) and not is_legit_host:
+        base_boost = 26 if is_qr else (20 if is_email else 24)
+        if len(scam_hits) + len(doc_hits) >= 2:
+            base_boost += 12
         score += base_boost
         matched_labels = list(dict.fromkeys((scam_hits + doc_hits)))[:3]
         reasons.append(f"Scam/social-engineering lure signals ({', '.join(matched_labels)})")
@@ -1132,11 +1099,11 @@ def _evaluate_score_and_reasons(
             or "logo" in txt_low
         )
         if has_stylized_qr_signal and pat_score == 0 and feed_score == 0 and not scam_hits and not is_legit_host:
-            score = max(score, 34)
-            score = min(score, 52)
-            reasons.append("Stylized/logo QR pattern detected—verify destination before opening")
+            score = max(score, 32)
+            score = min(score, 45)
+            reasons.append("Stylized/undecoded QR image—verify source before scanning")
         if target_url and scheme == "HTTP" and not is_legit_host:
-            score += 24
+            score += 18
             reasons.append("QR link uses unencrypted HTTP")
         if is_legit_host and pat_score == 0 and feed_score == 0 and trick_score == 0 and not scam_hits:
             score = _base_clean_score(target_url or text_data or content_type, host)
@@ -1158,26 +1125,22 @@ def _evaluate_score_and_reasons(
             score += 30
             reasons.append("Brand spoofing in sender domain")
         if email_src.get("risky_tld") and not is_legit_em:
-            score += 20
+            score += 16
             reasons.append("High-risk TLD in sender domain")
-        e_dns = email_src.get("dns") or {}
-        if e_dns and e_dns.get("checked") and not e_dns.get("has_mx") and not is_legit_em:
-            score += 22
-            reasons.append("Sender domain has no MX record")
 
     if (is_image or image_bytes) and reasons:
         score = max(score, 68)
 
     clamped = max(0, min(96, int(score)))
     tier = get_tier(clamped)
-    if tier == "SAFE" and clamped > 30 and not reasons:
+    if tier == "SAFE" and clamped > 40 and not reasons:
         clamped = _base_clean_score(target_url or text_data or content_type, host)
         tier = get_tier(clamped)
 
     if tier != "SAFE" and reasons:
         sig_seed = f"{content_type}|{text_data}|{ocr_text}|{len(reasons)}|{clamped}".encode("utf-8", errors="ignore")
-        fine_delta = (int(hashlib.sha256(sig_seed).hexdigest()[:4], 16) % 15) - 7
-        floor_val = 31 if tier == "SUSPICIOUS" else 61
+        fine_delta = (int(hashlib.sha256(sig_seed).hexdigest()[:4], 16) % 7) - 3
+        floor_val = 41 if tier == "SUSPICIOUS" else 71
         clamped = max(floor_val, min(96, int(clamped + fine_delta)))
         tier = get_tier(clamped)
 
@@ -1186,6 +1149,8 @@ def _evaluate_score_and_reasons(
         content_type, tier, clamped, target_url, host, scheme, reasons, enriched_text, intel_notes, beh_summary
     )
     return clamped, final_reasons, what_d, why_s, impact_s, ev_s, rec_s, beh_summary, ocr_text
+
+
 def _prune_cache() -> None:
     now = time.monotonic()
     expired = [k for k, (ts, _) in RESULT_CACHE.items() if (now - ts) > CACHE_TTL_SECONDS]
