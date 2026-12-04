@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import math
 import os
 import re
 import socket
 import ssl
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlparse
@@ -14,10 +16,17 @@ import dns.resolver
 import requests
 from bs4 import BeautifulSoup
 
+try:
+    from playwright.sync_api import sync_playwright  # type: ignore
+except Exception:
+    sync_playwright = None
+
 VT_API_KEY = (os.getenv("VIRUSTOTAL_API_KEY") or "").strip()
 GSB_API_KEY = (os.getenv("SAFE_BROWSING_API_KEY") or os.getenv("GSB_API_KEY") or "").strip()
 
-# High-abuse TLDs only (common commercial TLDs like .shop, .online, .site, .website, .live, .link excluded)
+PLAYWRIGHT_TIMEOUT_MS = 4500
+MAX_PLAYWRIGHT_SECONDS = 5.5
+
 RISKY_TLDS = (
     ".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".cfd", ".sbs",
     ".icu", ".click", ".work", ".zip", ".mov", ".rest", ".cam", ".pw", ".cc", ".buzz"
@@ -122,6 +131,23 @@ def is_ip_address(host: str) -> bool:
         return False
 
 
+def _is_blocked_local_or_private_host(host: str) -> bool:
+    h = (host or "").strip().lower().strip(".")
+    if not h or h in {"localhost", "localhost.localdomain"} or h.endswith(".local"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(h)
+        return bool(
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+        )
+    except ValueError:
+        return False
+
+
 def _root_domain_from_host(host: str) -> str:
     h = (host or "").strip().lower().strip(".")
     if is_ip_address(h) or not h:
@@ -134,7 +160,7 @@ def _root_domain_from_host(host: str) -> str:
 
 def get_domain_age_rdap(root_domain: str) -> dict:
     info = {"checked": False, "age_days": None, "created_date": None, "is_newly_registered": False}
-    if not root_domain or is_ip_address(root_domain):
+    if not root_domain or is_ip_address(root_domain) or _is_blocked_local_or_private_host(root_domain):
         return info
     try:
         r = requests.get(
@@ -161,7 +187,7 @@ def get_domain_age_rdap(root_domain: str) -> dict:
 
 def get_ssl_info(domain: str, port: int = 443) -> dict:
     info = {"tls_valid": False, "issuer": None, "not_after": None}
-    if not domain or is_ip_address(domain):
+    if not domain or is_ip_address(domain) or _is_blocked_local_or_private_host(domain):
         return info
     try:
         ctx = ssl.create_default_context()
@@ -336,6 +362,167 @@ def _request_with_https_fallback(url: str, headers: dict) -> requests.Response:
         raise
 
 
+def _should_run_playwright_layer2(target_url: str, root_dom: str, behaviour: dict) -> bool:
+    """Smart trigger: skip normal/clean pages for speed; run Playwright only on suspicious/JS/redirect/lure cues."""
+    if sync_playwright is None:
+        return False
+    host = (urlparse(target_url).hostname or "").lower()
+    if _is_blocked_local_or_private_host(host):
+        return False
+
+    is_shortener = any(h == host or host.endswith("." + h) for h in URL_SHORTENER_HOSTS)
+    is_tunnel = any(h in host for h in TUNNEL_AND_CLOUD_HOSTS)
+    has_lure = any(tok in target_url.lower() for tok in LOGIN_LURE_TOKENS + APK_CHEAT_LURE_TOKENS)
+
+    return bool(
+        behaviour.get("sparse_or_js_page")
+        or behaviour.get("redirect_count", 0) >= 1
+        or behaviour.get("cross_domain_redirect")
+        or behaviour.get("meta_refresh_detected")
+        or behaviour.get("external_form_actions")
+        or behaviour.get("suspicious_form_actions")
+        or behaviour.get("hidden_iframes", 0) >= 1
+        or is_shortener
+        or is_tunnel
+        or has_lure
+    )
+
+
+def _run_playwright_dynamic_check(target_url: str, root_dom: str, base_behaviour: dict) -> dict:
+    """Layer 2 dynamic browser inspection with strict timeout & safe fallback."""
+    t0 = time.monotonic()
+    updated = dict(base_behaviour)
+    updated["dynamic_layer"] = "skipped_or_unavailable"
+    if sync_playwright is None:
+        return updated
+
+    external_net_hosts: set[str] = set()
+    auto_download_seen = False
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                ignore_https_errors=True,
+            )
+            page = context.new_page()
+            page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+
+            def _route_handler(route):
+                req_url = route.request.url or ""
+                rtype = route.request.resource_type
+                if rtype in ("image", "media", "font"):
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+                    return
+                r_host = (urlparse(req_url).hostname or "").lower()
+                if r_host and not _is_blocked_local_or_private_host(r_host):
+                    if root_dom and _root_domain_from_host(r_host) != root_dom:
+                        external_net_hosts.add(r_host)
+                try:
+                    route.continue_()
+                except Exception:
+                    pass
+
+            def _on_download(_dl):
+                nonlocal auto_download_seen
+                auto_download_seen = True
+
+            page.route("**/*", _route_handler)
+            page.on("download", _on_download)
+
+            resp = page.goto(target_url, wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT_MS)
+            try:
+                page.wait_for_timeout(1200)
+            except Exception:
+                pass
+
+            final_u = page.url or base_behaviour.get("final_url") or target_url
+            updated["final_url"] = final_u
+            if resp is not None:
+                try:
+                    updated["http_status"] = resp.status
+                except Exception:
+                    pass
+
+            final_host = (urlparse(final_u).hostname or "").lower()
+            final_root = _root_domain_from_host(final_host)
+            if root_dom and final_root and root_dom != final_root:
+                updated["cross_domain_redirect"] = True
+
+            try:
+                title_txt = (page.title() or "").strip()[:100]
+                if title_txt:
+                    updated["title"] = title_txt
+            except Exception:
+                pass
+
+            try:
+                body_txt = re.sub(r"\s+", " ", (page.inner_text("body") or "")).strip()
+                if body_txt:
+                    updated["text_snippet"] = body_txt[:1500]
+                    updated["sparse_or_js_page"] = len(body_txt) < 80
+            except Exception:
+                pass
+
+            try:
+                dom_info = page.evaluate(
+                    """() => {
+                        const forms = Array.from(document.querySelectorAll('form'));
+                        const extActions = [];
+                        for (const f of forms) {
+                            const act = (f.getAttribute('action') || '').trim();
+                            if (act.startsWith('http://') || act.startsWith('https://')) {
+                                extActions.push(act.slice(0, 120));
+                            }
+                        }
+                        const hasPwd = Boolean(document.querySelector('input[type="password"]'));
+                        const iframes = Array.from(document.querySelectorAll('iframe'));
+                        let hiddenIf = 0;
+                        for (const fr of iframes) {
+                            const st = (fr.getAttribute('style') || '').toLowerCase().replace(/\\s+/g, '');
+                            const w = String(fr.getAttribute('width') || '');
+                            const h = String(fr.getAttribute('height') || '');
+                            if (st.includes('display:none') || st.includes('visibility:hidden') || st.includes('opacity:0') || w === '0' || h === '0') {
+                                hiddenIf += 1;
+                            }
+                        }
+                        return { extActions, hasPwd, hiddenIf };
+                    }"""
+                ) or {}
+                if dom_info.get("extActions"):
+                    merged_ext = list(dict.fromkeys((updated.get("external_form_actions") or []) + dom_info["extActions"]))
+                    updated["external_form_actions"] = merged_ext[:6]
+                if dom_info.get("hasPwd"):
+                    updated["has_password_field"] = True
+                    updated["has_credential_inputs"] = True
+                if int(dom_info.get("hiddenIf") or 0) > int(updated.get("hidden_iframes") or 0):
+                    updated["hidden_iframes"] = int(dom_info.get("hiddenIf") or 0)
+            except Exception:
+                pass
+
+            if external_net_hosts:
+                updated["dynamic_external_hosts"] = sorted(external_net_hosts)[:6]
+            if auto_download_seen:
+                updated["dynamic_auto_download"] = True
+            updated["dynamic_layer"] = "playwright_verified"
+            updated["dynamic_elapsed_sec"] = round(time.monotonic() - t0, 2)
+
+            try:
+                context.close()
+                browser.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        updated["dynamic_layer"] = f"fallback_after_error:{str(exc)[:60]}"
+        updated["dynamic_elapsed_sec"] = round(time.monotonic() - t0, 2)
+
+    return updated
+
+
 def fetch_live_behaviour(target: str, root_dom: str) -> dict:
     behaviour = {
         "final_url": target,
@@ -356,7 +543,14 @@ def fetch_live_behaviour(target: str, root_dom: str) -> dict:
         "script_obfuscation_hits": [],
         "hidden_iframes": 0,
         "urgency_keywords_found": [],
+        "dynamic_layer": "not_needed",
+        "dynamic_elapsed_sec": 0.0,
     }
+    host = (urlparse(target).hostname or "").lower()
+    if _is_blocked_local_or_private_host(host):
+        behaviour["fetch_error"] = "Blocked local/private network target"
+        return behaviour
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -456,6 +650,14 @@ def fetch_live_behaviour(target: str, root_dom: str) -> dict:
     except Exception as e:
         behaviour["fetch_error"] = str(e)[:120]
         behaviour["bot_blocked_or_evasive"] = True
+
+    if _should_run_playwright_layer2(target, root_dom, behaviour):
+        try:
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(_run_playwright_dynamic_check, behaviour.get("final_url") or target, root_dom, behaviour)
+                behaviour = fut.result(timeout=MAX_PLAYWRIGHT_SECONDS)
+        except Exception:
+            behaviour["dynamic_layer"] = "timeout_or_fallback"
 
     return behaviour
 
