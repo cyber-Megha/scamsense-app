@@ -1,23 +1,26 @@
+from __future__ import annotations
+
+import base64
+import math
 import os
 import re
-import math
 import socket
 import ssl
-import base64
-import requests
-import dns.resolver
-from datetime import datetime, timezone
-from urllib.parse import urlparse, unquote, parse_qs
-from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, unquote, urlparse
+
+import dns.resolver
+import requests
+from bs4 import BeautifulSoup
 
 VT_API_KEY = (os.getenv("VIRUSTOTAL_API_KEY") or "").strip()
 GSB_API_KEY = (os.getenv("SAFE_BROWSING_API_KEY") or os.getenv("GSB_API_KEY") or "").strip()
 
+# High-abuse TLDs only (common commercial TLDs like .shop, .online, .site, .website, .live, .link excluded)
 RISKY_TLDS = (
     ".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".cfd", ".sbs",
-    ".icu", ".click", ".link", ".work", ".zip", ".mov", ".rest", ".cam",
-    ".live", ".shop", ".online", ".site", ".website", ".pw", ".cc", ".buzz"
+    ".icu", ".click", ".work", ".zip", ".mov", ".rest", ".cam", ".pw", ".cc", ".buzz"
 )
 TUNNEL_AND_CLOUD_HOSTS = (
     "ngrok", "ngrok-free", "trycloudflare", "loclx", "serveo", "localtunnel",
@@ -119,6 +122,16 @@ def is_ip_address(host: str) -> bool:
         return False
 
 
+def _root_domain_from_host(host: str) -> str:
+    h = (host or "").strip().lower().strip(".")
+    if is_ip_address(h) or not h:
+        return h
+    parts = [p for p in h.split(".") if p]
+    if len(parts) >= 3 and parts[-2] in {"com", "net", "org", "gov", "edu", "co", "ac"} and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else h
+
+
 def get_domain_age_rdap(root_domain: str) -> dict:
     info = {"checked": False, "age_days": None, "created_date": None, "is_newly_registered": False}
     if not root_domain or is_ip_address(root_domain):
@@ -127,7 +140,7 @@ def get_domain_age_rdap(root_domain: str) -> dict:
         r = requests.get(
             f"https://rdap.org/domain/{root_domain}",
             timeout=2.5,
-            headers={"Accept": "application/rdap+json"}
+            headers={"Accept": "application/rdap+json"},
         )
         if r.status_code == 200:
             data = r.json() or {}
@@ -199,9 +212,10 @@ def inspect_wrapper_and_cloak(target_url: str, host: str) -> dict:
         nested_urls.append(m[:160])
 
     external_wrapped_hosts = []
+    host_root = _root_domain_from_host(host)
     for nu in nested_urls + decoded_b64_urls:
         nh = (urlparse(nu).hostname or "").lower()
-        if nh and host and not nh.endswith(host) and not host.endswith(nh):
+        if nh and host_root and _root_domain_from_host(nh) != host_root:
             external_wrapped_hosts.append(nh)
 
     double_encoded = (twice != once) and ("%" in once)
@@ -212,7 +226,7 @@ def inspect_wrapper_and_cloak(target_url: str, host: str) -> dict:
         "decoded_base64_lures": decoded_b64_urls[:3],
         "external_wrapped_hosts": list(dict.fromkeys(external_wrapped_hosts))[:4],
         "double_encoded_url": double_encoded,
-        "has_fragment_payload": bool(parsed.fragment and len(parsed.fragment) > 8)
+        "has_fragment_payload": bool(parsed.fragment and len(parsed.fragment) > 8),
     }
 
 
@@ -233,13 +247,14 @@ def inspect_oauth_and_params(target_url: str, host: str) -> dict:
 
     external_redirects = []
     suspicious_param_values = []
+    host_root = _root_domain_from_host(host)
     for rt in redirect_targets:
         rt_lower = rt.lower()
         if rt_lower.startswith(("javascript:", "data:", "vbscript:")):
             suspicious_param_values.append(rt[:120])
             continue
         rt_host = (urlparse(rt).hostname or "").lower()
-        if rt_host and host and not rt_host.endswith(host) and not host.endswith(rt_host):
+        if rt_host and host_root and _root_domain_from_host(rt_host) != host_root:
             external_redirects.append(rt[:160])
 
     scopes_raw = " ".join(qs.get("scope", [])).lower()
@@ -262,7 +277,7 @@ def inspect_oauth_and_params(target_url: str, host: str) -> dict:
         "risky_oauth_scopes": risky_scopes,
         "smuggle_or_affiliate_params": smuggle_hits,
         "has_base64_query_blob": has_base64_blob,
-        "query_param_count": len(qs)
+        "query_param_count": len(qs),
     }
 
 
@@ -272,7 +287,7 @@ def inspect_path_and_deception(target_url: str, host: str, root_dom: str) -> dic
     query_str = (parsed.query or "").lower()
     host_path_q = f"{host} {path_str} {query_str}"
 
-    lure_hits = [tok for tok in LOGIN_LURE_TOKENS if tok in f"{host} {path_str} {query_str}"]
+    lure_hits = [tok for tok in LOGIN_LURE_TOKENS if tok in host_path_q]
     apk_cheat_hits = [tok for tok in APK_CHEAT_LURE_TOKENS if tok in host_path_q]
 
     is_ugc_host = any(h in host for h in UGC_OR_PROFILE_HOSTS)
@@ -307,8 +322,18 @@ def inspect_path_and_deception(target_url: str, host: str, root_dom: str) -> dic
         "brand_mismatch_tokens": brand_hits[:5],
         "has_double_dash_trick": has_double_dash_trick,
         "encoded_percent_count": encoded_percent_count,
-        "gibberish_path_segments": gibberish_path_segments[:4]
+        "gibberish_path_segments": gibberish_path_segments[:4],
     }
+
+
+def _request_with_https_fallback(url: str, headers: dict) -> requests.Response:
+    try:
+        return requests.get(url, headers=headers, timeout=3.5, allow_redirects=True)
+    except requests.exceptions.SSLError:
+        if url.startswith("https://"):
+            http_alt = "http://" + url[len("https://"):]
+            return requests.get(http_alt, headers=headers, timeout=3.5, allow_redirects=True)
+        raise
 
 
 def fetch_live_behaviour(target: str, root_dom: str) -> dict:
@@ -330,14 +355,14 @@ def fetch_live_behaviour(target: str, root_dom: str) -> dict:
         "suspicious_form_actions": [],
         "script_obfuscation_hits": [],
         "hidden_iframes": 0,
-        "urgency_keywords_found": []
+        "urgency_keywords_found": [],
     }
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
     try:
-        resp = requests.get(target, headers=headers, timeout=3.5, allow_redirects=True)
+        resp = _request_with_https_fallback(target, headers)
         behaviour["http_status"] = resp.status_code
         behaviour["final_url"] = resp.url
 
@@ -349,8 +374,7 @@ def fetch_live_behaviour(target: str, root_dom: str) -> dict:
         behaviour["redirect_count"] = len(resp.history)
 
         final_host = (urlparse(resp.url).hostname or "").lower()
-        final_parts = [p for p in final_host.split(".") if p]
-        final_root = f"{final_parts[-2]}.{final_parts[-1]}" if len(final_parts) >= 2 else final_host
+        final_root = _root_domain_from_host(final_host)
         if root_dom and final_root and root_dom != final_root:
             behaviour["cross_domain_redirect"] = True
 
@@ -382,7 +406,7 @@ def fetch_live_behaviour(target: str, root_dom: str) -> dict:
                 (r"atob\s*\(", "atob() base64 decode"),
                 (r"document\.write\s*\(", "document.write()"),
                 (r"oncontextmenu\s*=|preventDefault\(\)", "context-menu/event block"),
-                (r"window\.location\s*=|location\.replace\s*\(|location\.href\s*=|window\.open\s*\(", "JS redirect/popup")
+                (r"window\.location\s*=|location\.replace\s*\(|location\.href\s*=|window\.open\s*\(", "JS redirect/popup"),
             ]
             for pat, label in obf_patterns:
                 if re.search(pat, script_blob, re.IGNORECASE):
@@ -400,7 +424,8 @@ def fetch_live_behaviour(target: str, root_dom: str) -> dict:
                 method = (form.get("method") or "get").strip().lower()
                 if action.startswith(("http://", "https://")):
                     act_host = (urlparse(action).hostname or "").lower()
-                    if root_dom and root_dom not in act_host:
+                    act_root = _root_domain_from_host(act_host)
+                    if root_dom and act_root and root_dom != act_root:
                         behaviour["external_form_actions"].append(action[:120])
                 elif action in ("", "#") or action.lower().startswith("javascript:"):
                     behaviour["suspicious_form_actions"].append(action or "<empty>")
@@ -449,8 +474,8 @@ def check_gsb(urls: list) -> dict:
                 "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
                 "platformTypes": ["ANY_PLATFORM"],
                 "threatEntryTypes": ["URL"],
-                "threatEntries": [{"url": u} for u in unique_urls]
-            }
+                "threatEntries": [{"url": u} for u in unique_urls],
+            },
         }
         r = requests.post(endpoint, json=payload, timeout=3)
         if r.status_code == 200:
@@ -475,7 +500,7 @@ def check_vt(target_url: str) -> dict:
             return {
                 "checked": True,
                 "malicious": int(stats.get("malicious", 0)),
-                "suspicious": int(stats.get("suspicious", 0))
+                "suspicious": int(stats.get("suspicious", 0)),
             }
     except Exception:
         pass
@@ -526,8 +551,7 @@ def analyze_email_source(raw_input: str) -> dict:
 
     email_addr = match.group(0).lower()
     local_part, dom = email_addr.split("@", 1)
-    parts = [p for p in dom.split(".") if p]
-    root_dom = f"{parts[-2]}.{parts[-1]}" if len(parts) >= 2 else dom
+    root_dom = _root_domain_from_host(dom)
 
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_dns = ex.submit(check_email_domain_dns, email_addr)
@@ -570,17 +594,17 @@ def analyze_email_source(raw_input: str) -> dict:
         "brand_mismatch_in_domain": brand_in_dom,
         "brand_in_local": brand_in_local,
         "lure_in_local": lure_in_local,
-        "high_digit_local": high_digit_local
+        "high_digit_local": high_digit_local,
     }
 
 
 def analyze_url_deep(url: str) -> dict:
     decoded = unquote((url or "").strip())
-    target = decoded if decoded.startswith(("http://", "https://")) else "http://" + decoded
+    target = decoded if decoded.startswith(("http://", "https://")) else "https://" + decoded
     parsed = urlparse(target)
     host = (parsed.hostname or "").lower()
+    root_dom = _root_domain_from_host(host)
     parts = [p for p in host.split(".") if p]
-    root_dom = f"{parts[-2]}.{parts[-1]}" if len(parts) >= 2 else host
 
     subdomain_labels = parts[:-2] if len(parts) > 2 else []
     gibberish_subs = [lbl for lbl in subdomain_labels if is_gibberish_label(lbl)]
@@ -619,7 +643,7 @@ def analyze_url_deep(url: str) -> dict:
         "ssl": ssl_res,
         "wrapper_cloak": inspect_wrapper_and_cloak(target, host),
         "oauth_analysis": inspect_oauth_and_params(target, host),
-        "path_context": inspect_path_and_deception(target, host, root_dom)
+        "path_context": inspect_path_and_deception(target, host, root_dom),
     }
 
     return {
@@ -629,5 +653,5 @@ def analyze_url_deep(url: str) -> dict:
         "behaviour": behaviour,
         "google_safe_browsing": gsb_res,
         "virustotal": vt_res,
-        "urlhaus_threat_feed": uh_res
+        "urlhaus_threat_feed": uh_res,
     }
