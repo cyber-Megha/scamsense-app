@@ -1,13 +1,16 @@
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from fastapi import FastAPI, UploadFile, File, Form
+
+from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from scanners import extract_text_from_document, decode_qr_from_image
-from threat_intel import analyze_url_deep, check_email_domain_dns, analyze_email_source
-from ai_engine import analyze_threat
 
-app = FastAPI(title="ScamSense Zero-Trust Threat Engine", version="5.6")
+from ai_engine import analyze_threat
+from scanners import decode_qr_from_image, extract_text_from_document
+from threat_intel import analyze_email_source, analyze_url_deep, check_email_domain_dns
+
+app = FastAPI(title="ScamSense Zero-Trust Threat Engine", version="5.7")
 
 app.add_middleware(
     CORSMiddleware,
@@ -16,12 +19,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Shared worker pool so we don't recreate executors per request or block on shutdown(wait=True)
+_INTEL_EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
-def _safe_url_intel(url: str, timeout_sec: float = 6.5):
+
+def _safe_url_intel(url: str, timeout_sec: float = 7.5):
     try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            fut = pool.submit(analyze_url_deep, url)
-            return fut.result(timeout=timeout_sec)
+        fut = _INTEL_EXECUTOR.submit(analyze_url_deep, url)
+        return fut.result(timeout=timeout_sec)
     except FuturesTimeoutError:
         return None
     except Exception:
@@ -38,7 +43,7 @@ def extract_and_scan_embedded_urls(text: str):
             if not clean_u or clean_u in seen:
                 continue
             seen.add(clean_u)
-            rep = _safe_url_intel(clean_u, timeout_sec=5.5)
+            rep = _safe_url_intel(clean_u, timeout_sec=4.5)
             if rep:
                 intel_reports.append(rep)
             if len(intel_reports) >= 2:
@@ -54,7 +59,7 @@ async def scan_url(url: str = Form(...)):
         clean_url = (url or "").strip()
         if not clean_url:
             return {"status": "error", "message": "Please provide a valid URL."}
-        deep_intel = _safe_url_intel(clean_url, timeout_sec=6.5)
+        deep_intel = _safe_url_intel(clean_url, timeout_sec=7.5)
         result = analyze_threat(
             content_type="Website URL",
             text_data=clean_url,
@@ -103,7 +108,7 @@ async def scan_qr(file: UploadFile = File(...)):
             )
         elif re.search(r"(https?://|www\.|\.[a-z]{2,})", low_p) and " " not in payload_str:
             c_type = "QR Code URL Payload"
-            url_intel = _safe_url_intel(payload_str, timeout_sec=6.0)
+            url_intel = _safe_url_intel(payload_str, timeout_sec=6.5)
             focus_note = (
                 "FORENSIC CHECK: Inspect decoded URL reputation, domain age, TLS, redirects, "
                 "shorteners/wrappers/parameters, and whether any logo or visual disguise in the QR image "
@@ -215,4 +220,7 @@ async def scan_image(file: UploadFile = File(...)):
         return {"status": "error", "message": f"Image scan failed: {exc}"}
 
 
-app.mount("/", StaticFiles(directory=".", html=True), name="frontend")
+if os.path.isdir("frontend"):
+    app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")
+else:
+    app.mount("/", StaticFiles(directory=".", html=True), name="frontend")
