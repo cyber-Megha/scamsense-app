@@ -8,7 +8,7 @@ import re
 import socket
 import ssl
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -24,8 +24,9 @@ except Exception:
 VT_API_KEY = (os.getenv("VIRUSTOTAL_API_KEY") or "").strip()
 GSB_API_KEY = (os.getenv("SAFE_BROWSING_API_KEY") or os.getenv("GSB_API_KEY") or "").strip()
 
-PLAYWRIGHT_TIMEOUT_MS = 4500
-MAX_PLAYWRIGHT_SECONDS = 5.5
+PLAYWRIGHT_TIMEOUT_MS = 3200
+MAX_PLAYWRIGHT_SECONDS = 3.8
+_INTEL_POOL = ThreadPoolExecutor(max_workers=6)
 
 RISKY_TLDS = (
     ".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".cfd", ".sbs",
@@ -165,7 +166,7 @@ def get_domain_age_rdap(root_domain: str) -> dict:
     try:
         r = requests.get(
             f"https://rdap.org/domain/{root_domain}",
-            timeout=2.5,
+            timeout=2.0,
             headers={"Accept": "application/rdap+json"},
         )
         if r.status_code == 200:
@@ -191,7 +192,7 @@ def get_ssl_info(domain: str, port: int = 443) -> dict:
         return info
     try:
         ctx = ssl.create_default_context()
-        with socket.create_connection((domain, port), timeout=2.5) as sock:
+        with socket.create_connection((domain, port), timeout=2.0) as sock:
             with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
                 cert = ssock.getpeercert()
                 info["tls_valid"] = True
@@ -354,11 +355,11 @@ def inspect_path_and_deception(target_url: str, host: str, root_dom: str) -> dic
 
 def _request_with_https_fallback(url: str, headers: dict) -> requests.Response:
     try:
-        return requests.get(url, headers=headers, timeout=3.5, allow_redirects=True)
+        return requests.get(url, headers=headers, timeout=2.5, allow_redirects=True)
     except requests.exceptions.SSLError:
         if url.startswith("https://"):
             http_alt = "http://" + url[len("https://"):]
-            return requests.get(http_alt, headers=headers, timeout=3.5, allow_redirects=True)
+            return requests.get(http_alt, headers=headers, timeout=2.5, allow_redirects=True)
         raise
 
 
@@ -436,7 +437,7 @@ def _run_playwright_dynamic_check(target_url: str, root_dom: str, base_behaviour
 
             resp = page.goto(target_url, wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT_MS)
             try:
-                page.wait_for_timeout(1200)
+                page.wait_for_timeout(800)
             except Exception:
                 pass
 
@@ -653,9 +654,15 @@ def fetch_live_behaviour(target: str, root_dom: str) -> dict:
 
     if _should_run_playwright_layer2(target, root_dom, behaviour):
         try:
-            with ThreadPoolExecutor(max_workers=1) as ex:
-                fut = ex.submit(_run_playwright_dynamic_check, behaviour.get("final_url") or target, root_dom, behaviour)
-                behaviour = fut.result(timeout=MAX_PLAYWRIGHT_SECONDS)
+            fut = _INTEL_POOL.submit(
+                _run_playwright_dynamic_check,
+                behaviour.get("final_url") or target,
+                root_dom,
+                behaviour,
+            )
+            behaviour = fut.result(timeout=MAX_PLAYWRIGHT_SECONDS)
+        except FuturesTimeoutError:
+            behaviour["dynamic_layer"] = "timeout_or_fallback"
         except Exception:
             behaviour["dynamic_layer"] = "timeout_or_fallback"
 
@@ -679,7 +686,7 @@ def check_gsb(urls: list) -> dict:
                 "threatEntries": [{"url": u} for u in unique_urls],
             },
         }
-        r = requests.post(endpoint, json=payload, timeout=3)
+        r = requests.post(endpoint, json=payload, timeout=2.2)
         if r.status_code == 200:
             matches = r.json().get("matches") or []
             if matches:
@@ -696,7 +703,7 @@ def check_vt(target_url: str) -> dict:
     try:
         url_id = base64.urlsafe_b64encode(target_url.encode()).decode().strip("=")
         endpoint = f"https://www.virustotal.com/api/v3/urls/{url_id}"
-        r = requests.get(endpoint, headers={"x-apikey": VT_API_KEY}, timeout=3)
+        r = requests.get(endpoint, headers={"x-apikey": VT_API_KEY}, timeout=2.2)
         if r.status_code == 200:
             stats = r.json().get("data", {}).get("attributes", {}).get("last_analysis_stats", {}) or {}
             return {
@@ -713,7 +720,7 @@ def check_urlhaus(target_url: str) -> dict:
     if not target_url:
         return {"checked": False, "listed": False, "threat": None}
     try:
-        r = requests.post("https://urlhaus-api.abuse.ch/v1/url/", data={"url": target_url}, timeout=3)
+        r = requests.post("https://urlhaus-api.abuse.ch/v1/url/", data={"url": target_url}, timeout=2.2)
         if r.status_code == 200:
             data = r.json() or {}
             if data.get("query_status") == "ok":
@@ -730,16 +737,16 @@ def check_email_domain_dns(sender: str) -> dict:
     dom = sender.split("@")[-1].strip().lower()
     rep = {"status": "checked", "sender_domain": dom, "has_mx": False, "has_spf": False, "has_dmarc": False}
     try:
-        rep["has_mx"] = len(dns.resolver.resolve(dom, "MX", lifetime=2)) > 0
+        rep["has_mx"] = len(dns.resolver.resolve(dom, "MX", lifetime=1.8)) > 0
     except Exception:
         pass
     try:
-        txts = [str(r).lower() for r in dns.resolver.resolve(dom, "TXT", lifetime=2)]
+        txts = [str(r).lower() for r in dns.resolver.resolve(dom, "TXT", lifetime=1.8)]
         rep["has_spf"] = any("v=spf1" in t for t in txts)
     except Exception:
         pass
     try:
-        dmarc_txts = [str(r).lower() for r in dns.resolver.resolve(f"_dmarc.{dom}", "TXT", lifetime=2)]
+        dmarc_txts = [str(r).lower() for r in dns.resolver.resolve(f"_dmarc.{dom}", "TXT", lifetime=1.8)]
         rep["has_dmarc"] = any("v=dmarc1" in t for t in dmarc_txts)
     except Exception:
         pass
@@ -755,11 +762,16 @@ def analyze_email_source(raw_input: str) -> dict:
     local_part, dom = email_addr.split("@", 1)
     root_dom = _root_domain_from_host(dom)
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        f_dns = ex.submit(check_email_domain_dns, email_addr)
-        f_age = ex.submit(get_domain_age_rdap, root_dom)
-        dns_rep = f_dns.result(timeout=3.0)
-        rdap_rep = f_age.result(timeout=3.0)
+    f_dns = _INTEL_POOL.submit(check_email_domain_dns, email_addr)
+    f_age = _INTEL_POOL.submit(get_domain_age_rdap, root_dom)
+    try:
+        dns_rep = f_dns.result(timeout=2.5)
+    except Exception:
+        dns_rep = {"status": "checked", "sender_domain": dom, "has_mx": False, "has_spf": False, "has_dmarc": False}
+    try:
+        rdap_rep = f_age.result(timeout=2.5)
+    except Exception:
+        rdap_rep = {"checked": False, "age_days": None, "created_date": None, "is_newly_registered": False}
 
     is_disposable = root_dom in DISPOSABLE_EMAIL_DOMAINS or dom in DISPOSABLE_EMAIL_DOMAINS
     is_free_provider = root_dom in FREE_PUBLIC_PROVIDERS
@@ -814,18 +826,32 @@ def analyze_url_deep(url: str) -> dict:
     behaviour = fetch_live_behaviour(target, root_dom)
     final_u = behaviour.get("final_url") or target
 
-    with ThreadPoolExecutor(max_workers=5) as ex:
-        f_rdap = ex.submit(get_domain_age_rdap, root_dom)
-        f_gsb = ex.submit(check_gsb, [target, final_u])
-        f_vt = ex.submit(check_vt, final_u)
-        f_uh = ex.submit(check_urlhaus, final_u)
-        f_ssl = ex.submit(get_ssl_info, host)
+    f_rdap = _INTEL_POOL.submit(get_domain_age_rdap, root_dom)
+    f_gsb = _INTEL_POOL.submit(check_gsb, [target, final_u])
+    f_vt = _INTEL_POOL.submit(check_vt, final_u)
+    f_uh = _INTEL_POOL.submit(check_urlhaus, final_u)
+    f_ssl = _INTEL_POOL.submit(get_ssl_info, host)
 
-        rdap_res = f_rdap.result(timeout=3.5) if f_rdap else {"checked": False, "age_days": None, "created_date": None, "is_newly_registered": False}
-        gsb_res = f_gsb.result(timeout=3.5) if f_gsb else {"checked": False, "is_dangerous": False, "threat_type": None}
-        vt_res = f_vt.result(timeout=3.5) if f_vt else {"checked": False, "malicious": 0, "suspicious": 0}
-        uh_res = f_uh.result(timeout=3.5) if f_uh else {"checked": False, "listed": False, "threat": None}
-        ssl_res = f_ssl.result(timeout=3.5) if f_ssl else {"tls_valid": False, "issuer": None, "not_after": None}
+    try:
+        rdap_res = f_rdap.result(timeout=2.5)
+    except Exception:
+        rdap_res = {"checked": False, "age_days": None, "created_date": None, "is_newly_registered": False}
+    try:
+        gsb_res = f_gsb.result(timeout=2.5)
+    except Exception:
+        gsb_res = {"checked": False, "is_dangerous": False, "threat_type": None}
+    try:
+        vt_res = f_vt.result(timeout=2.5)
+    except Exception:
+        vt_res = {"checked": False, "malicious": 0, "suspicious": 0}
+    try:
+        uh_res = f_uh.result(timeout=2.5)
+    except Exception:
+        uh_res = {"checked": False, "listed": False, "threat": None}
+    try:
+        ssl_res = f_ssl.result(timeout=2.5)
+    except Exception:
+        ssl_res = {"tls_valid": False, "issuer": None, "not_after": None}
 
     heuristics = {
         "protocol": parsed.scheme.upper(),
