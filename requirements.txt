@@ -1,6 +1,6 @@
-fastapi
-uvicorn
-python-multipart
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+python-multipart==0.0.17
 google-genai
 pydantic
 python-dotenv
@@ -11,3 +11,4 @@ dnspython
 beautifulsoup4
 opencv-python-headless
 pyzbar
+playwright      
