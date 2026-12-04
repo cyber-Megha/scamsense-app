@@ -768,6 +768,9 @@ def _prepare_image_for_vision(image_bytes: bytes) -> Image.Image:
     return Image.open(buf)
 
 
+_GEMINI_POOL = ThreadPoolExecutor(max_workers=4)
+
+
 def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | None:
     if not gemini_client:
         return None
@@ -781,26 +784,25 @@ def _call_gemini_safe(prompt: str, image_bytes: bytes | None = None) -> str | No
         except Exception as exc:
             print("[GEMINI_DEBUG] image prep failed:", exc)
 
-    wait_seconds = 14.0 if image_bytes else 7.0
+    wait_seconds = 5.5 if image_bytes else 3.5
+    primary_model = GEMINI_MODELS[0] if GEMINI_MODELS else None
+    if not primary_model:
+        return None
 
-    for model_name in GEMINI_MODELS:
-        try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                fut = pool.submit(
-                    gemini_client.models.generate_content,
-                    model=model_name,
-                    contents=contents,
-                )
-                resp = fut.result(timeout=wait_seconds)
-            txt = getattr(resp, "text", None)
-            if txt and txt.strip():
-                return txt.strip()
-        except FuturesTimeoutError:
-            print(f"[GEMINI_DEBUG] timeout on {model_name} after {wait_seconds}s")
-            continue
-        except Exception as exc:
-            print(f"[GEMINI_DEBUG] error on {model_name}: {exc}")
-            continue
+    try:
+        fut = _GEMINI_POOL.submit(
+            gemini_client.models.generate_content,
+            model=primary_model,
+            contents=contents,
+        )
+        resp = fut.result(timeout=wait_seconds)
+        txt = getattr(resp, "text", None)
+        if txt and txt.strip():
+            return txt.strip()
+    except FuturesTimeoutError:
+        print(f"[GEMINI_DEBUG] fast fallback on {primary_model} after {wait_seconds}s")
+    except Exception as exc:
+        print(f"[GEMINI_DEBUG] error on {primary_model}: {str(exc)[:100]}")
 
     return None
 
