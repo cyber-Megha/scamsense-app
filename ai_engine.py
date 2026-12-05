@@ -352,7 +352,7 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
     sender_host = ""
 
     raw_text = text_data or ""
-    m = re.search(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw_text)
+    m = re.search(r"([A-Za-z0-9._%+'-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw_text)
     if not m:
         return score_add, findings, sender_host
 
@@ -456,9 +456,20 @@ def _analyze_email_signals(text_data: str, extra_intel: dict) -> tuple[int, list
         if email_src.get("risky_tld") and not is_legit_org:
             score_add += 16
             findings.append("High-risk TLD in sender domain")
+        if email_src.get("has_unusual_local_chars") and not is_legit_org:
+            score_add += 24
+            findings.append("Unusual punctuation/character in sender local address")
+        if email_src.get("missing_mx_on_custom_domain") and not is_legit_org:
+            score_add += 26
+            findings.append("Custom sender domain missing valid MX mail records")
+        if email_src.get("high_digit_local") and not is_legit_org and not is_trusted_provider:
+            score_add += 14
+            findings.append("High numeric ratio in sender username")
+        if email_src.get("lure_in_local") and not is_legit_org:
+            score_add += 22
+            findings.append(f"Suspicious token in sender username: {', '.join(email_src['lure_in_local'][:3])}")
 
     return score_add, findings, sender_host
-
 
 def _extract_image_text_local(image_bytes: bytes | None) -> str:
     if not image_bytes:
