@@ -545,7 +545,10 @@ def check_email_domain_dns(sender: str) -> dict:
 
 
 def analyze_email_source(raw_input: str) -> dict:
-    match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", (raw_input or "").strip())
+    match = re.search(
+        r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        (raw_input or "").strip(),
+    )
     if not match:
         return {"status": "invalid_or_missing_email", "email": None}
 
@@ -553,30 +556,63 @@ def analyze_email_source(raw_input: str) -> dict:
     local_part, dom = email_addr.split("@", 1)
     root_dom = _root_domain_from_host(dom)
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        f_dns = ex.submit(check_email_domain_dns, email_addr)
-        f_age = ex.submit(get_domain_age_rdap, root_dom)
-        dns_rep = f_dns.result(timeout=3.0)
-        rdap_rep = f_age.result(timeout=3.0)
+    f_dns = _INTEL_POOL.submit(check_email_domain_dns, email_addr)
+    f_age = _INTEL_POOL.submit(get_domain_age_rdap, root_dom)
+    try:
+        dns_rep = f_dns.result(timeout=2.5)
+    except FuturesTimeoutError:
+        dns_rep = {
+            "status": "checked",
+            "sender_domain": dom,
+            "has_mx": False,
+            "has_spf": False,
+            "has_dmarc": False,
+        }
+    try:
+        rdap_rep = f_age.result(timeout=2.5)
+    except FuturesTimeoutError:
+        rdap_rep = {
+            "checked": False,
+            "age_days": None,
+            "created_date": None,
+            "is_newly_registered": False,
+        }
 
     is_disposable = root_dom in DISPOSABLE_EMAIL_DOMAINS or dom in DISPOSABLE_EMAIL_DOMAINS
     is_free_provider = root_dom in FREE_PUBLIC_PROVIDERS
     is_punycode = "xn--" in dom
     risky_tld = any(dom.endswith(tld) for tld in RISKY_TLDS)
 
+    # Substring-এর বদলে শব্দ/টোকেন ধরে ম্যাচিং (যাতে 'chatterjee'-এর ভেতর 'att' না ধরে)
+    local_tokens = {tok for tok in re.split(r"[^a-z0-9]+", local_part) if tok}
     brand_in_dom = [b for b in BRAND_IMPERSONATION_TOKENS if b in dom and b not in root_dom]
-    brand_in_local = [b for b in BRAND_IMPERSONATION_TOKENS if b in local_part]
-    lure_in_local = [t for t in LOGIN_LURE_TOKENS if t in local_part]
+    brand_in_local = [b for b in BRAND_IMPERSONATION_TOKENS if b in local_tokens]
+    lure_in_local = [t for t in LOGIN_LURE_TOKENS if t in local_tokens]
 
     free_provider_impersonation = bool(
-        is_free_provider and (
+        is_free_provider
+        and (
             brand_in_local
-            or any(k in local_part for k in ("support", "helpdesk", "kyc", "billing", "security", "official", "bank", "verify"))
+            or bool(
+                local_tokens
+                & {
+                    "support",
+                    "helpdesk",
+                    "kyc",
+                    "billing",
+                    "security",
+                    "official",
+                    "bank",
+                    "verify",
+                }
+            )
         )
     )
 
     digit_count = sum(c.isdigit() for c in local_part)
     high_digit_local = len(local_part) >= 6 and (digit_count / len(local_part)) >= 0.45
+    has_unusual_local_chars = bool(re.search(r"[^a-z0-9._+-]", local_part))
+    missing_mx_on_custom_domain = bool((not is_free_provider) and (not is_disposable) and (not dns_rep.get("has_mx")))
 
     return {
         "status": "checked",
@@ -595,8 +631,9 @@ def analyze_email_source(raw_input: str) -> dict:
         "brand_in_local": brand_in_local,
         "lure_in_local": lure_in_local,
         "high_digit_local": high_digit_local,
+        "has_unusual_local_chars": has_unusual_local_chars,
+        "missing_mx_on_custom_domain": missing_mx_on_custom_domain,
     }
-
 
 def analyze_url_deep(url: str) -> dict:
     decoded = unquote((url or "").strip())
