@@ -6,7 +6,7 @@ import os
 import re
 import socket
 import ssl
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -521,6 +521,8 @@ def check_urlhaus(target_url: str) -> dict:
         pass
     return {"checked": False, "listed": False, "threat": None}
 
+
+_INTEL_POOL = ThreadPoolExecutor(max_workers=4)
 
 def check_email_domain_dns(sender: str) -> dict:
     if not sender or "@" not in sender:
